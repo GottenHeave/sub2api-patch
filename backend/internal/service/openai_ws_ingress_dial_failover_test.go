@@ -407,6 +407,7 @@ func TestProxyResponsesWebSocketV2Passthrough_DialFailureTriggersFailover(t *tes
 	err := svc.proxyResponsesWebSocketV2Passthrough(
 		context.Background(), c, new(coderws.Conn), account, "sk-test", firstMsg, nil,
 		OpenAIWSProtocolDecision{Transport: OpenAIUpstreamTransportResponsesWebsocketV2, Reason: "ws_v2_mode_passthrough"},
+		"/v1/responses", "",
 	)
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
