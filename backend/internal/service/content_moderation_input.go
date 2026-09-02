@@ -61,6 +61,8 @@ func extractContentModerationInputCore(protocol string, body []byte, filterRemin
 		collector.collectLastRoleMessage(gjson.GetBytes(body, "messages"), "user", &parts, imagesPtr)
 	case ContentModerationProtocolOpenAIResponses:
 		collector.collectLastResponsesInput(gjson.GetBytes(body, "input"), &parts, imagesPtr)
+	case ContentModerationProtocolOpenAIRealtime:
+		collector.collectRealtimeEventInput(gjson.ParseBytes(body), &parts, imagesPtr)
 	case ContentModerationProtocolGemini:
 		collector.collectLastGeminiContent(gjson.GetBytes(body, "contents"), &parts, imagesPtr)
 	case ContentModerationProtocolOpenAIImages:
@@ -343,6 +345,68 @@ func (collector moderationTextCollector) collectSingleResponsesItem(item gjson.R
 	}
 	if images != nil && len(candidateImages) > 0 {
 		*images = append(*images, candidateImages...)
+	}
+}
+
+func (collector moderationTextCollector) collectRealtimeEventInput(event gjson.Result, parts *[]string, images *[]string) {
+	eventType := strings.ToLower(strings.TrimSpace(event.Get("type").String()))
+	switch eventType {
+	case "session.update":
+		collector.collectRealtimeSessionInput(event.Get("session"), parts, images)
+	case "conversation.item.create":
+		collector.collectRealtimeConversationItemInput(event.Get("item"), parts, images)
+	case "response.create":
+		collector.collectLastResponsesInput(event.Get("response.input"), parts, images)
+		if normalizeContentModerationText(strings.Join(*parts, "\n")) == "" && len(*images) == 0 {
+			collector.collectLastResponsesInput(event.Get("input"), parts, images)
+		}
+	default:
+		collector.collectRealtimeSessionInput(event.Get("session"), parts, images)
+		collector.collectRealtimeConversationItemInput(event.Get("item"), parts, images)
+	}
+}
+
+func (collector moderationTextCollector) collectRealtimeSessionInput(session gjson.Result, parts *[]string, images *[]string) {
+	if !session.IsObject() {
+		return
+	}
+	collector.addModerationText(parts, session.Get("instructions").String())
+}
+
+func (collector moderationTextCollector) collectRealtimeConversationItemInput(item gjson.Result, parts *[]string, images *[]string) {
+	if !item.IsObject() {
+		return
+	}
+	role := strings.ToLower(strings.TrimSpace(item.Get("role").String()))
+	if role != "" && role != "user" {
+		return
+	}
+	collector.collectRealtimeContentValue(item.Get("content"), parts, images)
+}
+
+func (collector moderationTextCollector) collectRealtimeContentValue(value gjson.Result, parts *[]string, images *[]string) {
+	switch {
+	case !value.Exists():
+		return
+	case value.Type == gjson.String:
+		collector.addModerationText(parts, value.String())
+	case value.IsArray():
+		value.ForEach(func(_, item gjson.Result) bool {
+			collector.collectRealtimeContentValue(item, parts, images)
+			return true
+		})
+	case value.IsObject():
+		typ := strings.ToLower(strings.TrimSpace(value.Get("type").String()))
+		switch typ {
+		case "image_url", "input_image", "image":
+			collector.collectContentValue(value, parts, images)
+			return
+		}
+		collector.addModerationText(parts, value.Get("text").String())
+		collector.addModerationText(parts, value.Get("transcript").String())
+		if value.Get("content").Exists() {
+			collector.collectRealtimeContentValue(value.Get("content"), parts, images)
+		}
 	}
 }
 
