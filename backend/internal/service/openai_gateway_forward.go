@@ -464,7 +464,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 	// Remember the decision across patch flushes and the subsequent OAuth transform.
-	synthesize := requestView.InstructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses
+	synthesize := requestView.InstructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses && !hasOpenAICodexExplicitSystemPromptBody(body)
 	cacheableDefault := synthesize && !isCompactRequest && usesCacheableCodexDeveloperPrefix(upstreamModel)
 	if synthesize && !cacheableDefault {
 		markPatchSet("instructions", defaultCodexSynthInstructions(upstreamModel))
