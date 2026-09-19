@@ -54,7 +54,7 @@ func TestClaudeCodeRequestKeepsItsIdentityAfterOtherClients(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 		c.Request.Header = headers.Clone()
-		account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{"account_uuid": "acc-1"}}
+		account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{"account_uuid": "acc-1", "email_address": "owner@example.com"}}
 		body := []byte(`{"model":"claude-haiku-4-5","system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.81; cc_entrypoint=cli; cch=00000;"}],"metadata":{"user_id":"{\"device_id\":\"d\",\"account_uuid\":\"\",\"session_id\":\"0b0f4f6e-6c1c-4a53-9c43-3c2f6a5d9b01\"}"},"messages":[{"role":"user","content":"hi"}]}`)
 		var req *http.Request
 		var wireBody []byte
@@ -95,6 +95,7 @@ func TestClaudeCodeRequestKeepsItsIdentityAfterOtherClients(t *testing.T) {
 						clientID := cache.fingerprint.ClientID
 						got, userID := send(t, cache, sdkHeaders(cli.UserAgent, cli), countTokens, false)
 						requireIdentity(t, want, got)
+						require.Equal(t, "acc-1", gjson.Get(userID, "account_uuid").String())
 						require.Equal(t, clientID, gjson.Get(userID, "device_id").String())
 					}
 				})
@@ -116,6 +117,7 @@ func TestClaudeCodeRequestKeepsItsIdentityAfterOtherClients(t *testing.T) {
 					}
 					got, userID := send(t, cache, headers, countTokens, false)
 					requireIdentity(t, want, got)
+					require.Equal(t, "acc-1", gjson.Get(userID, "account_uuid").String())
 					require.Equal(t, "client-1", gjson.Get(userID, "device_id").String())
 				})
 			}
