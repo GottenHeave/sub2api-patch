@@ -418,7 +418,7 @@ func (s *IdentityService) ApplyFingerprint(req *http.Request, fp *Fingerprint) {
 //
 // 重要：此函数使用 json.RawMessage 保留其他字段的原始字节，
 // 避免重新序列化导致 thinking 块等内容被修改。
-func (s *IdentityService) RewriteUserID(body []byte, accountID int64, accountUUID, cachedClientID, fingerprintUA string) ([]byte, error) {
+func (s *IdentityService) RewriteUserID(body []byte, account *Account, accountUUID, cachedClientID, fingerprintUA string) ([]byte, error) {
 	if len(body) == 0 || accountUUID == "" || cachedClientID == "" {
 		return body, nil
 	}
@@ -446,15 +446,16 @@ func (s *IdentityService) RewriteUserID(body []byte, accountID int64, accountUUI
 		return body, nil
 	}
 
-	sessionTail := parsed.SessionID // 原始session UUID
-
-	// 生成新的session hash: SHA256(accountID::sessionTail) -> UUID格式
-	seed := fmt.Sprintf("%d::%s", accountID, sessionTail)
-	newSessionHash := generateUUIDFromSeed(seed)
+	// The session ID is derived from the account email and is kept as sent without
+	// one. The device ID and account UUID do not depend on it.
+	sessionID := parsed.SessionID
+	if seed, err := accountEmailIdentitySeed(account, "claude-session-rewrite", sessionID); err == nil {
+		sessionID = generateUUIDFromSeed(seed)
+	}
 
 	// 根据客户端版本选择输出格式
 	version := ExtractCLIVersion(fingerprintUA)
-	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, newSessionHash, version)
+	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, sessionID, version)
 	if newUserID == userID {
 		return body, nil
 	}
@@ -474,13 +475,16 @@ func (s *IdentityService) RewriteUserID(body []byte, accountID int64, accountUUI
 // 避免重新序列化导致 thinking 块等内容被修改。
 func (s *IdentityService) RewriteUserIDWithMasking(ctx context.Context, body []byte, account *Account, accountUUID, cachedClientID, fingerprintUA string) ([]byte, error) {
 	// 先执行常规的 RewriteUserID 逻辑
-	newBody, err := s.RewriteUserID(body, account.ID, accountUUID, cachedClientID, fingerprintUA)
+	newBody, err := s.RewriteUserID(body, account, accountUUID, cachedClientID, fingerprintUA)
 	if err != nil {
 		return newBody, err
 	}
 
 	// 检查是否启用会话ID伪装
 	if !account.IsSessionIDMaskingEnabled() {
+		return newBody, nil
+	}
+	if _, err := accountEmailIdentitySeed(account, "claude-session-rewrite"); err != nil {
 		return newBody, nil
 	}
 
