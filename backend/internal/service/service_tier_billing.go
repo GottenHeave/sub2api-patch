@@ -67,8 +67,9 @@ func serviceTierCostRank(tier string) (rank int, known bool) {
 // — and OpenAI API-key credentials explicitly configured for Codex relays via
 // accounts.extra.openai_ignore_default_service_tier_downgrade — retain the
 // final outbound tier while still exposing the observed value.
+// Dedicated Codex API accounts follow the same response-tier contract.
 func ResolveOpenAIServiceTierBilling(account *Account, requested, observed string) ServiceTierBillingResolution {
-	if account != nil && account.IgnoresOpenAIDefaultServiceTierDowngrade() && codexOAuthResponseTierIsNonAuthoritative(observed) {
+	if account != nil && (account.IgnoresOpenAIDefaultServiceTierDowngrade() || account.IsCodexAPI()) && codexOAuthResponseTierIsNonAuthoritative(observed) {
 		return ServiceTierBillingResolution{
 			Requested: normalizeBillingServiceTier(requested),
 			Observed:  normalizeBillingServiceTier(observed),
