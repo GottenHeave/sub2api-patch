@@ -288,13 +288,18 @@ func TestUpdateExtraNilProbeRemovesKeyInsteadOfWritingJSONNull(t *testing.T) {
 func TestBulkUpdateOpenAITierAddressChange(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
 		executor := &recordingSQLExecutor{result: rowsAffectedResult(1)}
-		repo := newAccountRepositoryWithSQL(nil, executor, nil)
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		expectOrdinaryCredentialAccount(mock)
+		repo := newAccountRepositoryWithSQL(nil, credentialRecordingSQL{recordingSQLExecutor: executor, db: db}, nil)
 		updates := service.AccountBulkUpdate{Credentials: map[string]any{"base_url": "https://relay.example"}}
 		if explicit {
 			updates.Extra = map[string]any{service.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true}
 		}
-		_, err := repo.BulkUpdate(context.Background(), []int64{17}, updates)
+		_, err = repo.BulkUpdate(context.Background(), []int64{17}, updates)
 		require.NoError(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
 		require.NotEmpty(t, executor.execQueries)
 		query := normalizeSQLWhitespace(executor.execQueries[0])
 		if explicit {
@@ -367,6 +372,7 @@ func TestUpdateCredentialsAtomicallyClearsProbeForOpenAIAPIKeyIdentityChange(t *
 	t.Cleanup(func() { _ = client.Close() })
 
 	mock.ExpectBegin()
+	expectOrdinaryCredentialAccount(mock)
 	mock.ExpectExec(`(?s)UPDATE accounts.*credentials IS DISTINCT FROM \$1::jsonb.*- 'upstream_billing_probe'`).
 		WithArgs(`{"api_key":"sk-new"}`, int64(27)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -394,6 +400,7 @@ func TestUpdateWithAccountBillingSettingsRollsBackWhenOutboxFails(t *testing.T) 
 		WithArgs(int64(27), service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"sk-test"}`, nil).
 		WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync_enabled", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot", "opencode_group_unchanged", "opencode_auto", "opencode_snapshot", "grok_observed_models", "upstream_model_metadata", "group_sync_enabled"}).
 			AddRow(true, false, true, []byte(`true`), []byte(`true`), []byte(`{"status":"ok"}`), nil, nil, nil, false, nil, nil, nil, nil, nil))
+	mock.ExpectQuery("SELECT ag.group_id").WillReturnRows(sqlmock.NewRows([]string{"group_id"}))
 	mock.ExpectExec(`(?s)UPDATE .*accounts.*SET.*WHERE .*id.*`).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(`(?s)SELECT .* FROM "accounts" WHERE "id" = \$1`).
@@ -457,6 +464,7 @@ func TestUpdateCredentialsRollsBackWhenOutboxFails(t *testing.T) {
 	t.Cleanup(func() { _ = client.Close() })
 
 	mock.ExpectBegin()
+	expectOrdinaryCredentialAccount(mock)
 	mock.ExpectExec(`(?s)UPDATE accounts.*credentials IS DISTINCT FROM \$1::jsonb.*- 'upstream_billing_probe'`).
 		WithArgs(`{"api_key":"sk-new"}`, int64(27)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
