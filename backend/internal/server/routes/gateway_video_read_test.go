@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -163,6 +164,21 @@ func (r *videoRouteAccountRepo) GetByIDs(_ context.Context, ids []int64) ([]*ser
 		}
 	}
 	return out, nil
+}
+
+func (r *videoRouteAccountRepo) ListAllWithFilters(_ context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, error) {
+	if platform != "" || accountType != "" || status != "" || search != "" || privacyMode != "" || groupID <= 0 {
+		return nil, fmt.Errorf("video route fixture only supports group membership queries")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var members []service.Account
+	for _, acc := range r.accounts {
+		if slices.Contains(acc.GroupIDs, groupID) {
+			members = append(members, acc)
+		}
+	}
+	return r.cloneAccounts(members), nil
 }
 
 func (r *videoRouteAccountRepo) ListSchedulable(context.Context) ([]service.Account, error) {
