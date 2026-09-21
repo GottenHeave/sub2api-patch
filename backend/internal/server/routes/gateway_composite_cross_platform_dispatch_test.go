@@ -140,6 +140,10 @@ type compositeDispatchAccountRepo struct {
 	accounts []service.Account
 }
 
+func (r *compositeDispatchAccountRepo) ListAllWithFilters(context.Context, string, string, string, string, int64, string) ([]service.Account, error) {
+	return cloneCompositeDispatchAccounts(r.accounts), nil
+}
+
 func cloneCompositeDispatchAccounts(accounts []service.Account) []service.Account {
 	out := make([]service.Account, 0, len(accounts))
 	for _, account := range accounts {
