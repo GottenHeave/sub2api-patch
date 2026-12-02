@@ -1408,7 +1408,7 @@ index 000000000..0d456e7f9
 +func TestCodexAPIWSBridgeAuditReplayBudgetIncludesCollectorKeys(t *testing.T) {
 +	bridge, _ := newCodexAPIBridgeFixture(t, 1, codexAPIBridgeHTTPFixture{})
 +	key := strings.Repeat("x", int(CodexAPIResponsesBodyLimit))
-+	bridge.pending[""] = &codexAPIBridgeTurn{complete: true, input: []json.RawMessage{json.RawMessage(`{}`)}, collector: openAIWSToolCallReplayCollector{allSeen: map[string]struct{}{key: {}}}}
++	bridge.pending[""] = &codexAPIBridgeTurn{complete: true, input: []json.RawMessage{json.RawMessage(`{}`)}, collector: openAIWSToolCallReplayCollector{all: openAIWSReplayOutput{seen: map[string]struct{}{key: {}}}}}
 +	bridge.enforceReplayBudget()
 +	require.False(t, bridge.pending[""].complete)
 +	require.Empty(t, bridge.pending[""].collector.all.seen)
