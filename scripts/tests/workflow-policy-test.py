@@ -289,7 +289,7 @@ func observeUpstreamMessage() {
         self.assertIn(":latest-patch", RELEASE)
 
     def test_realtime_moderation_respects_optional_images(self) -> None:
-        patch = next(Path("patches/cur").glob("0009-*.patch")).read_text()
+        patch = next((ROOT / "patches/cur").glob("0009-*.patch")).read_text()
         self.assertIn('collector.collectRealtimeEventInput(gjson.ParseBytes(body), &parts, imagesPtr)', patch)
 
     def test_upstream_is_read_only(self) -> None:
