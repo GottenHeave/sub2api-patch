@@ -1426,7 +1426,7 @@ index 000000000..0d456e7f9
 +	}
 +	assertOwned(codexAPIOutputItemKey(item))
 +	var collector openAIWSToolCallReplayCollector
-+	collector.addAllItem(item)
++	collector.all.addItem(item)
 +	collector.addItem(item)
 +	for key := range collector.all.seen {
 +		assertOwned(key)
