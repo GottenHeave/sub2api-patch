@@ -19,6 +19,8 @@ RELEASE = (ROOT / ".github/workflows/auto-release.yml").read_text()
 class WorkflowPolicyTest(unittest.TestCase):
     def test_bridge_patch_defers_key_ownership_to_upstream(self) -> None:
         patch = next((ROOT / 'patches/cur').glob('0023-*.patch')).read_text()
+        self.assertNotIn('collector.allItems', patch)
+        self.assertNotIn('collector.allSeen', patch)
         relative = 'backend/internal/service/openai_ws_http_bridge.go'
         diff = patch.split(f'diff --git a/{relative} b/{relative}\n', 1)[1].split('\ndiff --git ', 1)[0]
         self.assertNotIn('c.allSeen', diff)

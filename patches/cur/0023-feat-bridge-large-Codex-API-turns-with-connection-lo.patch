@@ -840,9 +840,9 @@ index 000000000..ebeaf5bd6
 +	for lane, turn := range b.pending {
 +		total += len(lane) + len(turn.id)
 +		count(turn.input)
-+		count(turn.collector.allItems)
++		count(turn.collector.all.items)
 +		count(turn.collector.items)
-+		for key := range turn.collector.allSeen {
++		for key := range turn.collector.all.seen {
 +			total += len(key)
 +		}
 +		for key := range turn.collector.seen {
@@ -1411,7 +1411,7 @@ index 000000000..0d456e7f9
 +	bridge.pending[""] = &codexAPIBridgeTurn{complete: true, input: []json.RawMessage{json.RawMessage(`{}`)}, collector: openAIWSToolCallReplayCollector{allSeen: map[string]struct{}{key: {}}}}
 +	bridge.enforceReplayBudget()
 +	require.False(t, bridge.pending[""].complete)
-+	require.Empty(t, bridge.pending[""].collector.allSeen)
++	require.Empty(t, bridge.pending[""].collector.all.seen)
 +}
 +
 +func TestCodexAPIWSBridgeAuditRetainedKeysOwnTheirBytes(t *testing.T) {
@@ -1428,7 +1428,7 @@ index 000000000..0d456e7f9
 +	var collector openAIWSToolCallReplayCollector
 +	collector.addAllItem(item)
 +	collector.addItem(item)
-+	for key := range collector.allSeen {
++	for key := range collector.all.seen {
 +		assertOwned(key)
 +	}
 +	for key := range collector.seen {
