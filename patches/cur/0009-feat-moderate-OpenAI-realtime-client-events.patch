@@ -197,9 +197,9 @@ index 013c10c13de28173405bcd2753e77cf403f83de2..f87238aa371abe918bb3e161ede37a0f
 --- a/backend/internal/service/content_moderation_input.go
 +++ b/backend/internal/service/content_moderation_input.go
 @@ -43,2 +43,4 @@ func extractContentModerationInput(protocol string, body []byte, filterReminders
- 		collector.collectLastResponsesInput(gjson.GetBytes(body, "input"), &parts, &images)
+ 		collector.collectLastResponsesInput(gjson.GetBytes(body, "input"), &parts, imagesPtr)
 +	case ContentModerationProtocolOpenAIRealtime:
-+		collector.collectRealtimeEventInput(gjson.ParseBytes(body), &parts, &images)
++		collector.collectRealtimeEventInput(gjson.ParseBytes(body), &parts, imagesPtr)
  	case ContentModerationProtocolGemini:
 @@ -190,2 +192,64 @@ func (collector moderationTextCollector) responseItemHasModerationText(item gjso
  
