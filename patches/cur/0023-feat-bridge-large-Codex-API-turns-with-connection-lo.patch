@@ -1943,24 +1943,6 @@ index 066c769c2..07fa7f751 100644
  	body["stream"] = true
  	return json.Marshal(body)
  }
-@@ -314,7 +316,7 @@ func (c *openAIWSToolCallReplayCollector) addAllItem(item gjson.Result) {
- 	if _, ok := c.allSeen[key]; ok {
- 		return
- 	}
--	c.allSeen[key] = struct{}{}
-+	c.allSeen[strings.Clone(key)] = struct{}{}
- 	c.allItems = append(c.allItems, json.RawMessage(raw))
- }
- 
-@@ -342,7 +344,7 @@ func (c *openAIWSToolCallReplayCollector) addItem(item gjson.Result) {
- 	if _, ok := c.seen[key]; ok {
- 		return
- 	}
--	c.seen[key] = struct{}{}
-+	c.seen[strings.Clone(key)] = struct{}{}
- 	c.items = append(c.items, json.RawMessage(raw))
- }
- 
 diff --git a/backend/internal/service/openai_ws_v2/passthrough_relay.go b/backend/internal/service/openai_ws_v2/passthrough_relay.go
 index e9dc6890d..448e0c2f7 100644
 --- a/backend/internal/service/openai_ws_v2/passthrough_relay.go

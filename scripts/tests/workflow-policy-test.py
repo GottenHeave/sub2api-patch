@@ -17,6 +17,32 @@ RELEASE = (ROOT / ".github/workflows/auto-release.yml").read_text()
 
 
 class WorkflowPolicyTest(unittest.TestCase):
+    def test_bridge_patch_defers_key_ownership_to_upstream(self) -> None:
+        patch = next((ROOT / 'patches/cur').glob('0023-*.patch')).read_text()
+        relative = 'backend/internal/service/openai_ws_http_bridge.go'
+        diff = patch.split(f'diff --git a/{relative} b/{relative}\n', 1)[1].split('\ndiff --git ', 1)[0]
+        self.assertNotIn('c.allSeen', diff)
+        self.assertNotIn('+\tc.seen[strings.Clone(key)]', diff)
+        self.assertIn('+\tif account == nil || !account.IsCodexAPI()', diff)
+
+    def test_turn_state_preserves_sanitized_final_response(self) -> None:
+        patch = next((ROOT / 'patches/cur').glob('0013-*.patch')).read_text()
+        hunk = next(h for h in re.findall(r'(?ms)^@@ .*?(?=^@@ |^diff --git |\Z)', patch)
+                    if '+\t\tcommitTurnState()' in h and 'c.Data(' in h)
+        relative = 'backend/internal/service/openai_ws_forwarder_v2.go'
+        source = ('\t\t\tresponseID = strings.TrimSpace(gjson.GetBytes(finalResponse, "id").String())\n'
+                  '\t\t}\n\n'
+                  '\t\tc.Data(http.StatusOK, "application/json", stripOpenAISafetyReviewDetailsFromFailedResponseForClient(finalResponse))\n'
+                  '\t} else {\n\t\tflushStreamWriter(true)\n')
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / relative
+            target.parent.mkdir(parents=True)
+            target.write_text(source)
+            subprocess.run(['git', 'init', '-q', directory], check=True)
+            result = subprocess.run(['git', 'apply', '-'], input=f'--- a/{relative}\n+++ b/{relative}\n{hunk}', cwd=directory, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(target.read_text(), source.replace('\t\tc.Data(', '\t\tcommitTurnState()\n\t\tc.Data('))
+
     def test_gemini_idle_helper_owns_virtual_time(self) -> None:
         patch = next((ROOT / 'patches/cur').glob('0015-*.patch')).read_text()
         self.assertIn('+\t\tout = runAntigravityGeminiStreamWithIdleInBubble(t, userAgent, idle)', patch)
