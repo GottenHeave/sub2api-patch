@@ -17,6 +17,12 @@ RELEASE = (ROOT / ".github/workflows/auto-release.yml").read_text()
 
 
 class WorkflowPolicyTest(unittest.TestCase):
+    def test_forward_bridge_detection_uses_plain_guidance(self) -> None:
+        patch = next((ROOT / 'patches/cur').glob('0012-*.patch')).read_text()
+        relative = 'backend/internal/service/openai_gateway_forward.go'
+        self.assertIn(f'diff --git a/{relative} b/{relative}', patch)
+        self.assertIn('+\t\tbytes.Contains(body, []byte(openAICompatClaudeCodeTodoGuardText))', patch)
+
     def test_prompt_patch_uses_request_view_context(self) -> None:
         patch = next((ROOT / 'patches/cur').glob('0011-*.patch')).read_text()
         self.assertIn(' \tinstructionsEmpty := requestView.InstructionsEmpty\n', patch)

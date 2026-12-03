@@ -230,6 +230,14 @@ index 300bea37639d1ed70aac84d763e244200fc4068e..6d6c7ccf6e9b8161c5ed323987eacb2b
 +				require.NotContains(t, gjson.GetBytes(upstream.lastBody, "instructions").String(), codexImageGenerationBridgeText)
  				require.Equal(t, "shell", gjson.GetBytes(upstream.lastBody, "tools.0.name").String())
  			})
+diff --git a/backend/internal/service/openai_gateway_forward.go b/backend/internal/service/openai_gateway_forward.go
+--- a/backend/internal/service/openai_gateway_forward.go
++++ b/backend/internal/service/openai_gateway_forward.go
+@@ -244,3 +244,3 @@
+ 	compatMessagesBridge := isOpenAICompatMessagesBridgePromptCacheKey(requestView.PromptCacheKey) ||
+-		bytes.Contains(body, []byte(openAICompatClaudeCodeTodoGuardMarker))
++		bytes.Contains(body, []byte(openAICompatClaudeCodeTodoGuardText))
+ 	setOpenAICompatMessagesBridgeContext(c, compatMessagesBridge)
 diff --git a/backend/internal/service/openai_messages_bridge.go b/backend/internal/service/openai_messages_bridge.go
 index d67b4b1e9183ebaa64475117686b12bb369c20ec..5c04582fab444a2c789718b7fecf7c8a3d7bb19a 100644
 --- a/backend/internal/service/openai_messages_bridge.go
