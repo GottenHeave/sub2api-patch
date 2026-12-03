@@ -17,6 +17,11 @@ RELEASE = (ROOT / ".github/workflows/auto-release.yml").read_text()
 
 
 class WorkflowPolicyTest(unittest.TestCase):
+    def test_prompt_patch_uses_request_view_context(self) -> None:
+        patch = next((ROOT / 'patches/cur').glob('0011-*.patch')).read_text()
+        self.assertIn(' \tinstructionsEmpty := requestView.InstructionsEmpty\n', patch)
+        self.assertIn('&& !hasOpenAICodexExplicitSystemPromptBody(body)', patch)
+
     def test_codex_gateway_uses_current_user_slot_helper(self) -> None:
         patch = next((ROOT / 'patches/cur').glob('0017-*.patch')).read_text()
         self.assertNotIn('TryAcquireUserSlotForAPIKey(', patch)

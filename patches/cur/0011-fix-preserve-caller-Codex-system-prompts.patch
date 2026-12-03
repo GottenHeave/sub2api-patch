@@ -322,7 +322,7 @@ index 56673c1c235eab49ef08878dcab7beb761d8b0f6..78af87cba14633e7b3550ab577e0f6a8
 --- a/backend/internal/service/openai_gateway_forward.go
 +++ b/backend/internal/service/openai_gateway_forward.go
 @@ -370,3 +370,3 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
- 	instructionsEmpty := !instructions.Exists() || instructions.Type != gjson.String || strings.TrimSpace(instructions.String()) == ""
+ 	instructionsEmpty := requestView.InstructionsEmpty
 -	if instructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses {
 +	if instructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses && !hasOpenAICodexExplicitSystemPromptBody(body) {
  		markPatchSet("instructions", defaultCodexSynthInstructions(upstreamModel))
