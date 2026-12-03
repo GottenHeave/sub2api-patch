@@ -17,6 +17,12 @@ RELEASE = (ROOT / ".github/workflows/auto-release.yml").read_text()
 
 
 class WorkflowPolicyTest(unittest.TestCase):
+    def test_codex_gateway_uses_current_user_slot_helper(self) -> None:
+        patch = next((ROOT / 'patches/cur').glob('0017-*.patch')).read_text()
+        self.assertNotIn('TryAcquireUserSlotForAPIKey(', patch)
+        self.assertIn('TryAcquireUserSlot(ctx, subject.UserID, subject.Concurrency)', patch)
+        self.assertIn('+\tdefer userRelease()', patch)
+
     def test_bridge_patch_defers_key_ownership_to_upstream(self) -> None:
         patch = next((ROOT / 'patches/cur').glob('0023-*.patch')).read_text()
         for removed_identifier in ('allItems', 'allSeen', 'addAllItem'):
