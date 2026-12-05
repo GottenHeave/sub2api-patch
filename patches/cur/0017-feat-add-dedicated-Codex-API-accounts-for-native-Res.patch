@@ -1353,6 +1353,15 @@ index e8d4d32707fbd3393c1f966303a2117cf43165aa..c69b47022515ab320833d08cd9e9cff7
 -		AccountType:      service.AccountTypeAPIKey,
 +		AccountType:      accountType,
  		AccountQuotaCost: 3.5,
+diff --git a/backend/internal/server/routes/gateway_composite_cross_platform_dispatch_test.go b/backend/internal/server/routes/gateway_composite_cross_platform_dispatch_test.go
+--- a/backend/internal/server/routes/gateway_composite_cross_platform_dispatch_test.go
++++ b/backend/internal/server/routes/gateway_composite_cross_platform_dispatch_test.go
+@@ -144,1 +144,5 @@
++func (r *compositeDispatchAccountRepo) ListAllWithFilters(context.Context, string, string, string, string, int64, string) ([]service.Account, error) {
++	return cloneCompositeDispatchAccounts(r.accounts), nil
++}
++
+ func cloneCompositeDispatchAccounts(accounts []service.Account) []service.Account {
 diff --git a/backend/internal/server/routes/codex_api_gateway_test.go b/backend/internal/server/routes/codex_api_gateway_test.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..94a3733028934ac29c9a3875613b85bd9c98626f
