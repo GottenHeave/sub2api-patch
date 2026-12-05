@@ -17,6 +17,14 @@ RELEASE = (ROOT / ".github/workflows/auto-release.yml").read_text()
 
 
 class WorkflowPolicyTest(unittest.TestCase):
+    def test_endpoint_patches_preserve_composite_and_ollama_guards(self) -> None:
+        shared = next((ROOT / 'patches/cur').glob('0004-*.patch')).read_text()
+        codex = next((ROOT / 'patches/cur').glob('0017-*.patch')).read_text()
+        self.assertEqual(shared.count('!openAISchedulingModelSupported(ctx,'), 4)
+        self.assertIn('!openAISchedulingPlatformMatchesAccount(ctx, account, platform)', codex)
+        self.assertIn('input.Platform == PlatformOllamaCloud', codex)
+        self.assertIn("props.account?.type !== 'codex-api' && supportsAccountSchedulingThresholdOverridePlatform(props.account?.platform) && !isOllamaCreditsAccount.value", codex)
+
     def test_forward_bridge_detection_uses_plain_guidance(self) -> None:
         patch = next((ROOT / 'patches/cur').glob('0012-*.patch')).read_text()
         relative = 'backend/internal/service/openai_gateway_forward.go'

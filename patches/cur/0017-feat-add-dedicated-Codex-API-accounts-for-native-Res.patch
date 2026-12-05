@@ -2013,10 +2013,13 @@ index 5d778b75ce8396f94e73431d94cb1ef1c9d57b82..c5b428f00cfb4d1733406f481ed52d85
 -	case AccountTypeAPIKey, AccountTypeUpstream, AccountTypeBedrock, AccountTypeServiceAccount:
 +	case AccountTypeAPIKey, AccountTypeCodexAPI, AccountTypeUpstream, AccountTypeBedrock, AccountTypeServiceAccount:
  		return true
-@@ -414,5 +414,8 @@ func normalizeOpenAILongContextBillingUpdateExtra(account *Account, input *Updat
+@@ -414,8 +414,11 @@ func normalizeOpenAILongContextBillingUpdateExtra(account *Account, input *Updat
  func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]any) (*Account, error) {
  	if input.Platform == PlatformTypeSafe && input.Type != AccountTypeAPIKey {
  		return nil, errors.New("typesafe accounts only support apikey credentials")
+ 	}
+ 	if input.Platform == PlatformOllamaCloud && input.Type != AccountTypeAPIKey {
+ 		return nil, errors.New("ollama_cloud accounts only support apikey credentials")
  	}
 +	if err := ValidateCodexAPIAccount(input.Platform, input.Type, input.Credentials); err != nil {
 +		return nil, err
@@ -2728,7 +2731,7 @@ index be0bc80b152fe5295fef258322f70499163a1d76..dfc64cbc2f4b75db389be12641172736
 +	if account.IsCodexAPI() {
 +		return "dedicated_codex_api_account"
 +	}
- 	if account.Platform != platform || !account.IsOpenAICompatible() {
+ 	if !account.IsOpenAICompatible() || !openAISchedulingPlatformMatchesAccount(ctx, account, platform) {
 diff --git a/frontend/src/components/account/AccountTestModal.vue b/frontend/src/components/account/AccountTestModal.vue
 index 5192d0b66707af023bd6b5419f1be42a7df68bd8..ea6d727e8361a03de240f1d487934382cff500aa 100644
 --- a/frontend/src/components/account/AccountTestModal.vue
@@ -2901,9 +2904,9 @@ index 4e9bbff7a12a7b10df322692d402e4ad493d3007..7f7ad67744f2e44e2a1d2cdf8cde2b82
 +import CodexAPICredentialsFields from '@/components/account/CodexAPICredentialsFields.vue'
  import UpstreamGroupSyncButton from '@/components/account/UpstreamGroupSyncButton.vue'
 @@ -3470,3 +3473,3 @@ const ACCOUNT_SCHEDULING_THRESHOLD_CREDENTIAL_KEY = 'account_scheduling_threshol
- const supportsAccountSchedulingThresholdOverride = computed(() =>
--  supportsAccountSchedulingThresholdOverridePlatform(props.account?.platform)
-+  props.account?.type !== 'codex-api' && supportsAccountSchedulingThresholdOverridePlatform(props.account?.platform)
+ const supportsAccountSchedulingThresholdOverride = computed(
+-  () => supportsAccountSchedulingThresholdOverridePlatform(props.account?.platform) && !isOllamaCreditsAccount.value
++  () => props.account?.type !== 'codex-api' && supportsAccountSchedulingThresholdOverridePlatform(props.account?.platform) && !isOllamaCreditsAccount.value
  )
 @@ -4331,3 +4334,3 @@ const syncFormFromAccount = (newAccount: Account | null) => {
      loadModelRestrictionFromMapping(bedrockCreds.model_mapping as Record<string, unknown> | undefined)
