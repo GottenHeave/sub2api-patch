@@ -5,8 +5,8 @@ Subject: [PATCH 24/24] feat: show Codex API subscription quota in account
  usage
 
 ---
- .../service/account_usage_codex_api.go        |  57 +++++++++
- .../service/account_usage_codex_api_test.go   | 114 ++++++++++++++++++
+ .../service/account_usage_codex_api.go        |  59 +++++++++
+ .../service/account_usage_codex_api_test.go   | 115 ++++++++++++++++++
  .../internal/service/account_usage_service.go |   6 +
  .../internal/service/codex_api_transport.go   |   5 +
  backend/internal/service/wire.go              |   1 +
@@ -15,16 +15,16 @@ Subject: [PATCH 24/24] feat: show Codex API subscription quota in account
  frontend/src/types/index.ts                   |   2 +
  frontend/src/views/admin/AccountsView.vue     |   2 +-
  .../AccountsView.usageWindowsHint.spec.ts     |  17 +++
- 10 files changed, 359 insertions(+), 3 deletions(-)
+ 10 files changed, 362 insertions(+), 3 deletions(-)
  create mode 100644 backend/internal/service/account_usage_codex_api.go
  create mode 100644 backend/internal/service/account_usage_codex_api_test.go
 
 diff --git a/backend/internal/service/account_usage_codex_api.go b/backend/internal/service/account_usage_codex_api.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..c9d8d2da8de2a983f02587c085fc19a50bff8346
+index 0000000000000000000000000000000000000000..35a1b956ce882b33233185c7f99837717cf99587
 --- /dev/null
 +++ b/backend/internal/service/account_usage_codex_api.go
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,59 @@
 +package service
 +
 +import (
@@ -51,6 +51,8 @@ index 0000000000000000000000000000000000000000..c9d8d2da8de2a983f02587c085fc19a5
 +	if err != nil {
 +		return nil, fmt.Errorf("invalid Codex API usage configuration")
 +	}
++	req.Header.Set("X-Codex-Gateway-Authorization", req.Header.Get("Authorization"))
++	req.Header.Del("Authorization")
 +	proxyURL := ""
 +	if account.Proxy != nil {
 +		proxyURL = account.Proxy.URL()
@@ -84,10 +86,10 @@ index 0000000000000000000000000000000000000000..c9d8d2da8de2a983f02587c085fc19a5
 +}
 diff --git a/backend/internal/service/account_usage_codex_api_test.go b/backend/internal/service/account_usage_codex_api_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..3e5ab5f0ddfe7f051c46e8f9df5fd25d8ef14b82
+index 0000000000000000000000000000000000000000..1ae7721bd14a343447be5f1d6fc45e873c2b2570
 --- /dev/null
 +++ b/backend/internal/service/account_usage_codex_api_test.go
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,115 @@
 +package service
 +
 +import (
@@ -114,7 +116,8 @@ index 0000000000000000000000000000000000000000..3e5ab5f0ddfe7f051c46e8f9df5fd25d
 +		require.Equal(t, account.Concurrency, concurrency)
 +		require.Equal(t, http.MethodGet, req.Method)
 +		require.Equal(t, "https://gateway.example/prefix/backend-api/wham/usage", req.URL.String())
-+		require.Equal(t, "Bearer sk-upstream", req.Header.Get("Authorization"))
++		require.Equal(t, "Bearer sk-upstream", req.Header.Get("X-Codex-Gateway-Authorization"))
++		require.NotContains(t, req.Header, "Authorization")
 +		require.Empty(t, req.Header.Get("ChatGPT-Account-ID"))
 +		require.True(t, HTTPUpstreamRedirectsDisabled(req.Context()))
 +		require.Equal(t, HTTPUpstreamProfileRaw, HTTPUpstreamProfileFromContext(req.Context()))
