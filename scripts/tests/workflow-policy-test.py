@@ -17,6 +17,12 @@ RELEASE = (ROOT / ".github/workflows/auto-release.yml").read_text()
 
 
 class WorkflowPolicyTest(unittest.TestCase):
+    def test_realtime_forwarding_preserves_attempt_context(self) -> None:
+        patch = next((ROOT / 'patches/cur').glob('0007-*.patch')).read_text()
+        for method in ('ProxyResponsesWebSocketFromClient', 'ProxyRealtimeWebSocketFromClient'):
+            self.assertIn(method + '(wsAttemptCtx, c, wsConn', patch)
+            self.assertNotIn(method + '(ctx, c, wsConn', patch)
+
     def test_endpoint_patches_preserve_composite_and_ollama_guards(self) -> None:
         shared = next((ROOT / 'patches/cur').glob('0004-*.patch')).read_text()
         codex = next((ROOT / 'patches/cur').glob('0017-*.patch')).read_text()
