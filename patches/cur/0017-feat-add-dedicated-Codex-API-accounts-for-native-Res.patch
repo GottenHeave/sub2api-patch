@@ -672,7 +672,32 @@ index 6891eb7b80feab248bbbd471c944177f022dffef..3f26180816185ba596cf0665f875b7f0
  	mock.ExpectBegin()
 +	expectOrdinaryCredentialAccount(mock)
  	mock.ExpectExec(`(?s)UPDATE accounts.*CASE.*AND credentials IS DISTINCT FROM \$1::jsonb\s+AND \(\s+credentials -> 'api_key' IS DISTINCT FROM`).
-@@ -359,2 +365,3 @@ func TestUpdateCredentialsPlainCNAPIKeyAccountCleanupStaysSemanticallyEquivalent
+@@ -351,5 +357,9 @@ func TestBulkUpdateOllamaBaseURLNullSafeAndSyncsAPIBaseURLs(t *testing.T) {
+ 		exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
+-		repo := newAccountRepositoryWithSQL(nil, exec, nil)
++		db, mock, err := sqlmock.New()
++		require.NoError(t, err)
++		t.Cleanup(func() { _ = db.Close() })
++		expectOrdinaryCredentialAccount(mock)
++		repo := newAccountRepositoryWithSQL(nil, credentialRecordingSQL{recordingSQLExecutor: exec, db: db}, nil)
+ 
+-		_, err := repo.BulkUpdate(context.Background(), []int64{17}, service.AccountBulkUpdate{
++		_, err = repo.BulkUpdate(context.Background(), []int64{17}, service.AccountBulkUpdate{
+ 			Credentials: map[string]any{"base_url": nil},
+@@ -365,5 +375,10 @@ func TestBulkUpdateOllamaBaseURLNullSafeAndSyncsAPIBaseURLs(t *testing.T) {
+ 		exec := &recordingSQLExecutor{result: rowsAffectedResult(2)}
+-		repo := newAccountRepositoryWithSQL(nil, exec, nil)
++		db, mock, err := sqlmock.New()
++		require.NoError(t, err)
++		t.Cleanup(func() { _ = db.Close() })
++		expectOrdinaryCredentialAccount(mock)
++		expectOrdinaryCredentialAccount(mock)
++		repo := newAccountRepositoryWithSQL(nil, credentialRecordingSQL{recordingSQLExecutor: exec, db: db}, nil)
+ 
+-		_, err := repo.BulkUpdate(context.Background(), []int64{17, 18}, service.AccountBulkUpdate{
++		_, err = repo.BulkUpdate(context.Background(), []int64{17, 18}, service.AccountBulkUpdate{
+ 			Credentials: map[string]any{"base_url": "https://relay.example.com/v1"},
+@@ -419,2 +434,3 @@ func TestUpdateCredentialsPlainCNAPIKeyAccountCleanupStaysSemanticallyEquivalent
  	mock.ExpectBegin()
 +	expectOrdinaryCredentialAccount(mock)
  	mock.ExpectExec(`(?s)UPDATE accounts.*- 'upstream_billing_probe'.*- 'ollama_cloud_usage_session'.*- 'ollama_cloud_usage_auto_refresh'.*- 'ollama_cloud_usage_snapshot'`).
