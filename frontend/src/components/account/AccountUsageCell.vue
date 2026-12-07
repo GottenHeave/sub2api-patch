@@ -126,6 +126,11 @@
     </template>
 
     <template v-else-if="isCodexAPI">
+      <OpenAIQuotaResetCell
+        :account="account"
+        @account-updated="handleQuotaResetAccountUpdated"
+        @reset-completed="loadUsage({ source: 'active', bypassCache: true })"
+      />
       <div v-if="loading" class="h-3 w-24 animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
       <div v-else-if="error" class="max-w-[200px] truncate text-xs text-red-500" :title="error">{{ error }}</div>
       <div v-else-if="codexAPIQuotaGroups.length" class="space-y-1">
