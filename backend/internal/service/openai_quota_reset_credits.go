@@ -35,6 +35,13 @@ type openAIRateLimitResetCreditDetails struct {
 	AutoResetCandidates  []openAIAutoResetCreditCandidate
 }
 
+func (details *openAIRateLimitResetCreditDetails) availableCount() int {
+	if details.AvailableCount != nil {
+		return *details.AvailableCount
+	}
+	return details.AvailableCreditCount
+}
+
 // openAIAutoResetCreditCandidate 仅在服务内部流转。上游卡 ID 不进入 API DTO、
 // 账号 extra 或日志，避免管理端响应扩大敏感标识暴露面。
 type openAIAutoResetCreditCandidate struct {
