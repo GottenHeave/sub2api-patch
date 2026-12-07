@@ -65,6 +65,7 @@
       <button
         type="button"
         data-testid="codex-credits"
+        v-if="!isCodexAPI"
         class="inline-flex max-w-full items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 transition-colors hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-emerald-400 dark:hover:bg-emerald-900/30"
         :disabled="loading || resetting"
         :title="creditsButtonTitle"
@@ -73,7 +74,7 @@
         {{ t('admin.accounts.openaiQuotaReset.points') }}
         <span class="truncate tabular-nums">{{ creditsDisplay }}</span>
       </button>
-      <OpenAIReferralCell :account="account" />
+      <OpenAIReferralCell v-if="!isCodexAPI" :account="account" />
     </div>
 
     <div v-if="creditsCacheWarning" class="text-[10px] text-amber-600 dark:text-amber-400">
@@ -199,12 +200,13 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'account-updated': [account: Account]
+  'reset-completed': []
 }>()
 
 const { t } = useI18n()
 
-// Visible only for OpenAI OAuth accounts.
-const visible = computed(() => props.account.platform === 'openai' && props.account.type === 'oauth')
+const isCodexAPI = computed(() => props.account.platform === 'openai' && props.account.type === 'codex-api')
+const visible = computed(() => isCodexAPI.value || (props.account.platform === 'openai' && props.account.type === 'oauth'))
 
 const loading = ref(false)
 const resetting = ref(false)
@@ -290,6 +292,7 @@ const autoResetStateClass = computed(() => {
 // longer exist. A snapshot claiming credits with no usable expiration left is
 // treated as absent, which keeps the reset button gated on a live query.
 const readCachedResetCredits = (account: Account): OpenAIQuotaUsage | null => {
+  if (account.type === 'codex-api') return null
   const cached = account.extra?.codex_reset_credit_snapshot
   if (!cached || typeof cached !== 'object' || Array.isArray(cached)) return null
 
@@ -457,6 +460,10 @@ const handleQuery = async () => {
     }
   } catch (e) {
     if (props.account.id !== accountID) return
+    if (isCodexAPI.value) {
+      cachedData.value = null
+      data.value = null
+    }
     error.value = extractErrorMessage(e)
   } finally {
     if (props.account.id === accountID) loading.value = false
@@ -500,6 +507,7 @@ const confirmReset = async () => {
       data.value = null
     }
     if (result.account) emit('account-updated', result.account)
+    emit('reset-completed')
 
     if (result.warning_code === 'reset_credit_cache_refresh_failed') {
       resetWarning.value = t('admin.accounts.openaiQuotaReset.resetCacheRefreshFailed')
@@ -514,6 +522,10 @@ const confirmReset = async () => {
     }
   } catch (e) {
     if (props.account.id !== accountID) return
+    if (isCodexAPI.value) {
+      cachedData.value = null
+      data.value = null
+    }
     error.value = extractErrorMessage(e)
   } finally {
     if (props.account.id === accountID) resetting.value = false
