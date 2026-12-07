@@ -129,10 +129,10 @@ type OpenAIQuotaResetResult struct {
 	WindowsReset int                     `json:"windows_reset"`
 }
 
-// OpenAIQuotaService queries and consumes ChatGPT/Codex rate-limit reset credits
-// for OpenAI OAuth accounts. It reuses the privacy client factory so all calls
-// flow through the impersonated HTTP client (Cloudflare-friendly TLS fingerprint).
+// OpenAIQuotaService manages quota through the OAuth client or the account's
+// configured Codex API gateway.
 type OpenAIQuotaService struct {
+	codexGateway         *OpenAIGatewayService
 	accountRepo          AccountRepository
 	proxyRepo            ProxyRepository
 	tokenProvider        *OpenAITokenProvider
@@ -161,11 +161,25 @@ func NewOpenAIQuotaService(
 	}
 }
 
-// QueryUsage fetches the latest rate-limit/usage snapshot for the given OpenAI
-// OAuth account. Returns infraerrors so the handler layer can map them to
-// stable error codes / HTTP statuses.
+// QueryUsage fetches the account's usage windows and available reset credits.
 func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*OpenAIQuotaUsage, error) {
-	accessToken, chatGPTAccountID, proxyURL, fedRAMP, err := s.prepareUpstreamCall(ctx, accountID)
+	account, err := s.loadQuotaAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if account.IsCodexAPI() {
+		usage, err := s.codexGateway.codexAPIUsage(ctx, account)
+		if err != nil {
+			return nil, err
+		}
+		details, err := s.codexGateway.codexAPIResetDetails(ctx, account)
+		if err != nil {
+			return nil, err
+		}
+		usage.RateLimitResetCredits = &OpenAIRateLimitResetCredits{AvailableCount: details.availableCount(), Credits: details.Credits}
+		return usage, nil
+	}
+	accessToken, chatGPTAccountID, proxyURL, fedRAMP, err := s.prepareOAuthQuotaCall(ctx, account)
 	if err != nil {
 		return nil, err
 	}
@@ -387,8 +401,17 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 		if loadErr != nil {
 			return nil, infraerrors.Newf(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found: %v", loadErr)
 		}
+		if acc == nil {
+			return nil, infraerrors.New(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
+		}
 		if acc.IsShadow() {
 			return nil, ErrSparkShadowResetNotSupported
+		}
+		if acc.IsCodexAPI() && !targeted {
+			if err := scopedAccountAccess(ctx, s.accountRepo, acc, "openai.quota.reset", false); err != nil {
+				return nil, err
+			}
+			return s.codexGateway.resetCodexAPICredit(ctx, acc, redeemRequestID)
 		}
 	}
 
@@ -462,19 +485,34 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 // token via the shared TokenProvider, and resolves the chatgpt-account-id and
 // proxy URL. Centralized so QueryUsage / ResetCredit share validation.
 func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID int64) (accessToken, chatGPTAccountID, proxyURL string, fedRAMP bool, err error) {
-	if s == nil || s.accountRepo == nil || s.privacyClientFactory == nil {
-		return "", "", "", false, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
+	account, err := s.loadQuotaAccount(ctx, accountID)
+	if err != nil {
+		return "", "", "", false, err
+	}
+	return s.prepareOAuthQuotaCall(ctx, account)
+}
+
+func (s *OpenAIQuotaService) loadQuotaAccount(ctx context.Context, accountID int64) (*Account, error) {
+	if s == nil || s.accountRepo == nil {
+		return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
 	}
 
 	account, err := s.accountRepo.GetByID(ctx, accountID)
 	if err != nil {
-		return "", "", "", false, infraerrors.Newf(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found: %v", err)
+		return nil, infraerrors.Newf(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found: %v", err)
 	}
 	if account == nil {
-		return "", "", "", false, infraerrors.New(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
+		return nil, infraerrors.New(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
 	}
 	if err := scopedAccountAccess(ctx, s.accountRepo, account, scopedAccountOperation(ctx, "openai.quota.read"), true); err != nil {
-		return "", "", "", false, err
+		return nil, err
+	}
+	return account, nil
+}
+
+func (s *OpenAIQuotaService) prepareOAuthQuotaCall(ctx context.Context, account *Account) (accessToken, chatGPTAccountID, proxyURL string, fedRAMP bool, err error) {
+	if s.privacyClientFactory == nil {
+		return "", "", "", false, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
 	}
 	if account.Platform != PlatformOpenAI {
 		return "", "", "", false, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_INVALID_PLATFORM", "account is not an OpenAI account")
