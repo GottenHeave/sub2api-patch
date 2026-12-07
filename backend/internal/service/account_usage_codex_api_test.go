@@ -57,6 +57,75 @@ func TestAccountUsageCodexAPIQueriesGateway(t *testing.T) {
 	require.Equal(t, 1, calls)
 }
 
+func TestCodexAPIManualCreditFlow(t *testing.T) {
+	account := newCodexModelsAPIKeyTestAccount("https://gateway.example/prefix/v1")
+	account.Type = AccountTypeCodexAPI
+	denied := false
+	empty := false
+	resultCode := "reset"
+	var calls []string
+	gateway := newCodexModelsAPIKeyTestService(&codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+		calls = append(calls, req.Method+" "+req.URL.Path)
+		require.Empty(t, req.Header.Get("Authorization"))
+		require.Equal(t, "Bearer sk-upstream", req.Header.Get("X-Codex-Gateway-Authorization"))
+		require.True(t, HTTPUpstreamRedirectsDisabled(req.Context()))
+		switch req.URL.Path {
+		case "/prefix/backend-api/wham/usage":
+			return ordinaryModelsUpstreamResponse(`{}`), nil
+		case "/prefix/backend-api/wham/rate-limit-reset-credits":
+			require.Equal(t, http.MethodGet, req.Method)
+			resp := ordinaryModelsUpstreamResponse(`{"available_count":1,"credits":[{"id":"credit-1","expires_at":"2099-01-01T00:00:00Z"}]}`)
+			if empty {
+				return ordinaryModelsUpstreamResponse(`{"available_count":0,"credits":[]}`), nil
+			}
+			if denied {
+				resp.StatusCode = http.StatusForbidden
+			}
+			return resp, nil
+		default:
+			require.Equal(t, "/prefix/backend-api/wham/rate-limit-reset-credits/consume", req.URL.Path)
+			require.Equal(t, http.MethodPost, req.Method)
+			var body map[string]string
+			require.NoError(t, json.NewDecoder(req.Body).Decode(&body))
+			require.NotEmpty(t, body["redeem_request_id"])
+			require.Equal(t, "credit-1", body["credit_id"])
+			return ordinaryModelsUpstreamResponse(`{"windows_reset":2,"code":"` + resultCode + `"}`), nil
+		}
+	}})
+	svc := ProvideOpenAIQuotaService(codexAPIConnectionTestRepository{account: account}, nil, nil, nil, nil, gateway)
+	usage, err := svc.QueryUsage(t.Context(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, 1, usage.RateLimitResetCredits.AvailableCount)
+	require.Len(t, calls, 2)
+	result, err := svc.ResetCredit(t.Context(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, 2, result.WindowsReset)
+	require.Len(t, calls, 4)
+	denied = true
+	_, err = svc.ResetCredit(t.Context(), account.ID)
+	require.ErrorContains(t, err, "403")
+	require.Len(t, calls, 5)
+	require.Equal(t, "GET /prefix/backend-api/wham/rate-limit-reset-credits", calls[4])
+	denied = false
+	for _, code := range []string{"nothing_to_reset", "no_credit", "already_redeemed"} {
+		resultCode = code
+		_, err = svc.ResetCredit(t.Context(), account.ID)
+		require.ErrorContains(t, err, code)
+	}
+	empty = true
+	before := len(calls)
+	_, err = svc.ResetCredit(t.Context(), account.ID)
+	require.ErrorContains(t, err, "no reset credits")
+	for _, endpoint := range []struct{ method, path string }{
+		{http.MethodGet, codexResetCreditsPath}, {http.MethodPost, codexResetCreditsPath + "/consume"},
+	} {
+		req := httptest.NewRequest(endpoint.method, endpoint.path, nil)
+		_, err := gateway.RoundTripCodexAPI(t.Context(), account, req, endpoint.path)
+		require.Error(t, err)
+	}
+	require.Len(t, calls, before+1)
+}
+
 func TestAccountUsageCodexAPIFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
