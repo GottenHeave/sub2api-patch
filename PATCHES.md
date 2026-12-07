@@ -58,6 +58,7 @@ Row 25 was added on 2026-11-17 as a temporary GPT-6.2 Sol/Astra import.
 | 23: Codex API large-request bridge | Reuse HTTP bridging and complete connection-local replay, retain native continuation and bound Responses ingress/decompression | Dedicated HTTP/WS handlers, bridge, shared replay/relay/decoder helpers and tests | 13 | +1790 / -25 |
 | 24: Codex API subscription quota | Query the configured gateway and show subscription windows through existing account usage loading; keep public inference routes unchanged | Account usage service, shared transport builder, provider wiring, account usage UI/types/batch eligibility and tests | 10 | +359 / -3 |
 | 25: GPT-6.2 pricing regression | Verify Sol/Astra twelve-hour cache-write pricing with and without the pricing resolver; full model support is supplied by upstream | `service/openai_gpt62_downstream_test.go` | 1 | +31 / -0 |
+| 26: Codex API manual reset | Query reset credits and redeem one after administrator confirmation using the account's configured gateway | Account usage and quota services, admin account cells and tests | 9 | +258 / -28 |
 
 ## Behavior boundaries
 
@@ -126,7 +127,7 @@ Row 25 was added on 2026-11-17 as a temporary GPT-6.2 Sol/Astra import.
 
 ## Applying selected capabilities
 
-Apply patches in numerical order. The complete series contains all 25 patches.
+Apply patches in numerical order. The complete series contains all 26 patches.
 For separate capabilities:
 
 - STT: 3, 4, 5, 6. Patch 3 supplies cached-token compatibility, not audio pricing.
@@ -167,7 +168,10 @@ For separate capabilities:
   model support is supplied by upstream, including identities, metadata,
   compatibility validation, frontend presets and request-time Ultrafast rates.
   Dedicated Codex API request and model-list passthrough remains unchanged.
-  All 25 patches are applied; no automatic duplicate skipping is enabled.
+- Patch 26 keeps reset-credit operations out of public inference routes. The
+  gateway must permit the restricted usage, credit-list and consume endpoints.
+  Refreshing the quota does not redeem a credit.
+  All 26 patches are applied; no automatic duplicate skipping is enabled.
 - GPT-6 Sol/Luna and Claude Opus 5.5 support now comes from upstream; the early
   downstream import is no longer needed.
 

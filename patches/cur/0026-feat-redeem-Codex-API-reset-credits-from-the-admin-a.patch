@@ -1,0 +1,440 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sub2api-patch automation <actions@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 13:02:47 +0000
+Subject: [PATCH 26/26] feat: redeem Codex API reset credits from the admin
+ account row
+
+---
+ .../service/account_usage_codex_api.go        | 94 +++++++++++++++++--
+ .../service/account_usage_codex_api_test.go   | 69 ++++++++++++++
+ .../service/openai_quota_reset_credits.go     |  7 ++
+ .../internal/service/openai_quota_service.go  | 62 +++++++++---
+ backend/internal/service/wire.go              |  1 +
+ .../components/account/AccountUsageCell.vue   |  5 +
+ .../account/OpenAIQuotaResetCell.vue          | 18 +++-
+ .../__tests__/AccountUsageCell.spec.ts        |  9 +-
+ .../OpenAIQuotaResetCell.spark_shadow.spec.ts | 21 +++++
+ 9 files changed, 258 insertions(+), 28 deletions(-)
+
+diff --git a/backend/internal/service/account_usage_codex_api.go b/backend/internal/service/account_usage_codex_api.go
+index 35a1b956ce882b33233185c7f99837717cf99587..8ede45d3ef6ed9d7f5f9128c5b86c4f707e4112f 100644
+--- a/backend/internal/service/account_usage_codex_api.go
++++ b/backend/internal/service/account_usage_codex_api.go
+@@ -3,2 +3,3 @@ package service
+ import (
++	"bytes"
+ 	"context"
+@@ -9,2 +10,4 @@ import (
+ 	"time"
++
++	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+ )
+@@ -12,3 +15,17 @@ import (
+ func (s *AccountUsageService) getCodexAPIUsage(ctx context.Context, account *Account) (*UsageInfo, error) {
+-	gateway := s.openaiGatewayService
++	payload, err := s.openaiGatewayService.codexAPIUsage(ctx, account)
++	if err != nil {
++		return nil, err
++	}
++	now := time.Unix(payload.FetchedAt, 0)
++	payload.Credits = nil
++	return &UsageInfo{
++		UpdatedAt:     &now,
++		CodexAPIQuota: payload,
++	}, nil
++}
++
++const codexResetCreditsPath = "/backend-api/wham/rate-limit-reset-credits"
++
++func (gateway *OpenAIGatewayService) codexAPIQuotaRequest(ctx context.Context, account *Account, method, path string, data []byte) ([]byte, error) {
+ 	if gateway == nil || gateway.httpUpstream == nil {
+@@ -18,3 +35,3 @@ func (s *AccountUsageService) getCodexAPIUsage(ctx context.Context, account *Acc
+ 	defer cancel()
+-	incoming, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/backend-api/wham/usage", nil)
++	incoming, err := http.NewRequestWithContext(ctx, method, "http://localhost"+path, bytes.NewReader(data))
+ 	if err != nil {
+@@ -28,2 +45,5 @@ func (s *AccountUsageService) getCodexAPIUsage(ctx context.Context, account *Acc
+ 	req.Header.Del("Authorization")
++	if len(data) > 0 {
++		req.Header.Set("Content-Type", "application/json")
++	}
+ 	proxyURL := ""
+@@ -37,2 +57,5 @@ func (s *AccountUsageService) getCodexAPIUsage(ctx context.Context, account *Acc
+ 	defer func() { _ = resp.Body.Close() }()
++	if resp.StatusCode == http.StatusForbidden {
++		return nil, infraerrors.New(http.StatusForbidden, "CODEX_GATEWAY_QUOTA_FORBIDDEN", "Codex gateway denied quota access (HTTP 403); check permission for restricted account endpoints")
++	}
+ 	if resp.StatusCode != http.StatusOK {
+@@ -45,2 +68,10 @@ func (s *AccountUsageService) getCodexAPIUsage(ctx context.Context, account *Acc
+ 	}
++	return body, nil
++}
++
++func (gateway *OpenAIGatewayService) codexAPIUsage(ctx context.Context, account *Account) (*OpenAIQuotaUsage, error) {
++	body, err := gateway.codexAPIQuotaRequest(ctx, account, http.MethodGet, "/backend-api/wham/usage", nil)
++	if err != nil {
++		return nil, err
++	}
+ 	var payload OpenAIQuotaUsage
+@@ -49,11 +80,54 @@ func (s *AccountUsageService) getCodexAPIUsage(ctx context.Context, account *Acc
+ 	}
+-	now := time.Now()
+-	return &UsageInfo{
+-		UpdatedAt: &now,
+-		CodexAPIQuota: &OpenAIQuotaUsage{
+-			RateLimit:            payload.RateLimit,
+-			AdditionalRateLimits: payload.AdditionalRateLimits,
+-			FetchedAt:            now.Unix(),
+-		},
++	return &OpenAIQuotaUsage{
++		RateLimit:            payload.RateLimit,
++		AdditionalRateLimits: payload.AdditionalRateLimits,
++		Credits:              payload.Credits,
++		FetchedAt:            time.Now().Unix(),
+ 	}, nil
+ }
++
++func (gateway *OpenAIGatewayService) codexAPIResetDetails(ctx context.Context, account *Account) (*openAIRateLimitResetCreditDetails, error) {
++	body, err := gateway.codexAPIQuotaRequest(ctx, account, http.MethodGet, codexResetCreditsPath, nil)
++	if err != nil {
++		return nil, err
++	}
++	details, err := parseOpenAIRateLimitResetCreditDetails(body)
++	if err != nil || (details.AvailableCount == nil && !details.CreditListPresent) {
++		return nil, fmt.Errorf("invalid Codex API reset credits response")
++	}
++	return &details, nil
++}
++
++func (gateway *OpenAIGatewayService) resetCodexAPICredit(ctx context.Context, account *Account, redeemID string) (*OpenAIQuotaResetResult, error) {
++	details, err := gateway.codexAPIResetDetails(ctx, account)
++	if err != nil {
++		return nil, err
++	}
++	if details.availableCount() == 0 {
++		return nil, infraerrors.New(http.StatusConflict, "CODEX_NO_RESET_CREDIT", "no reset credits available")
++	}
++	params := map[string]string{"redeem_request_id": redeemID}
++	if id := earliestOpenAIResetCreditID(details); id != "" {
++		params["credit_id"] = id
++	}
++	data, err := json.Marshal(params)
++	if err != nil {
++		return nil, err
++	}
++	body, err := gateway.codexAPIQuotaRequest(ctx, account, http.MethodPost, codexResetCreditsPath+"/consume", data)
++	if err != nil {
++		return nil, err
++	}
++	var result OpenAIQuotaResetResult
++	if err := json.Unmarshal(body, &result); err != nil {
++		return nil, fmt.Errorf("invalid Codex API reset response; check remaining credits")
++	}
++	switch result.Code {
++	case "reset":
++		return &OpenAIQuotaResetResult{Code: result.Code, WindowsReset: result.WindowsReset}, nil
++	case "no_credit", "nothing_to_reset", "already_redeemed":
++		return nil, infraerrors.Newf(http.StatusConflict, "CODEX_RESET_NOT_APPLIED", "Codex gateway did not apply a new reset: %s", result.Code)
++	default:
++		return nil, fmt.Errorf("unknown Codex API reset result; check remaining credits")
++	}
++}
+diff --git a/backend/internal/service/account_usage_codex_api_test.go b/backend/internal/service/account_usage_codex_api_test.go
+index 1ae7721bd14a343447be5f1d6fc45e873c2b2570..a8b80be1ecefdf6cb3a621705fe48e025912f66c 100644
+--- a/backend/internal/service/account_usage_codex_api_test.go
++++ b/backend/internal/service/account_usage_codex_api_test.go
+@@ -59,2 +59,71 @@ func TestAccountUsageCodexAPIQueriesGateway(t *testing.T) {
+ 
++func TestCodexAPIManualCreditFlow(t *testing.T) {
++	account := newCodexModelsAPIKeyTestAccount("https://gateway.example/prefix/v1")
++	account.Type = AccountTypeCodexAPI
++	denied := false
++	empty := false
++	resultCode := "reset"
++	var calls []string
++	gateway := newCodexModelsAPIKeyTestService(&codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
++		calls = append(calls, req.Method+" "+req.URL.Path)
++		require.Empty(t, req.Header.Get("Authorization"))
++		require.Equal(t, "Bearer sk-upstream", req.Header.Get("X-Codex-Gateway-Authorization"))
++		require.True(t, HTTPUpstreamRedirectsDisabled(req.Context()))
++		switch req.URL.Path {
++		case "/prefix/backend-api/wham/usage":
++			return ordinaryModelsUpstreamResponse(`{}`), nil
++		case "/prefix/backend-api/wham/rate-limit-reset-credits":
++			require.Equal(t, http.MethodGet, req.Method)
++			resp := ordinaryModelsUpstreamResponse(`{"available_count":1,"credits":[{"id":"credit-1","expires_at":"2099-01-01T00:00:00Z"}]}`)
++			if empty {
++				return ordinaryModelsUpstreamResponse(`{"available_count":0,"credits":[]}`), nil
++			}
++			if denied {
++				resp.StatusCode = http.StatusForbidden
++			}
++			return resp, nil
++		default:
++			require.Equal(t, "/prefix/backend-api/wham/rate-limit-reset-credits/consume", req.URL.Path)
++			require.Equal(t, http.MethodPost, req.Method)
++			var body map[string]string
++			require.NoError(t, json.NewDecoder(req.Body).Decode(&body))
++			require.NotEmpty(t, body["redeem_request_id"])
++			require.Equal(t, "credit-1", body["credit_id"])
++			return ordinaryModelsUpstreamResponse(`{"windows_reset":2,"code":"` + resultCode + `"}`), nil
++		}
++	}})
++	svc := ProvideOpenAIQuotaService(codexAPIConnectionTestRepository{account: account}, nil, nil, nil, nil, gateway)
++	usage, err := svc.QueryUsage(t.Context(), account.ID)
++	require.NoError(t, err)
++	require.Equal(t, 1, usage.RateLimitResetCredits.AvailableCount)
++	require.Len(t, calls, 2)
++	result, err := svc.ResetCredit(t.Context(), account.ID)
++	require.NoError(t, err)
++	require.Equal(t, 2, result.WindowsReset)
++	require.Len(t, calls, 4)
++	denied = true
++	_, err = svc.ResetCredit(t.Context(), account.ID)
++	require.ErrorContains(t, err, "403")
++	require.Len(t, calls, 5)
++	require.Equal(t, "GET /prefix/backend-api/wham/rate-limit-reset-credits", calls[4])
++	denied = false
++	for _, code := range []string{"nothing_to_reset", "no_credit", "already_redeemed"} {
++		resultCode = code
++		_, err = svc.ResetCredit(t.Context(), account.ID)
++		require.ErrorContains(t, err, code)
++	}
++	empty = true
++	before := len(calls)
++	_, err = svc.ResetCredit(t.Context(), account.ID)
++	require.ErrorContains(t, err, "no reset credits")
++	for _, endpoint := range []struct{ method, path string }{
++		{http.MethodGet, codexResetCreditsPath}, {http.MethodPost, codexResetCreditsPath + "/consume"},
++	} {
++		req := httptest.NewRequest(endpoint.method, endpoint.path, nil)
++		_, err := gateway.RoundTripCodexAPI(t.Context(), account, req, endpoint.path)
++		require.Error(t, err)
++	}
++	require.Len(t, calls, before+1)
++}
++
+ func TestAccountUsageCodexAPIFailures(t *testing.T) {
+diff --git a/backend/internal/service/openai_quota_reset_credits.go b/backend/internal/service/openai_quota_reset_credits.go
+index b87e3fd0d1e2c2e8b96a4cd2df09c3b290df3efa..0596ca2dca0d9f6b346a1965aaa245323e5fac08 100644
+--- a/backend/internal/service/openai_quota_reset_credits.go
++++ b/backend/internal/service/openai_quota_reset_credits.go
+@@ -37,2 +37,9 @@ type openAIRateLimitResetCreditDetails struct {
+ 
++func (details *openAIRateLimitResetCreditDetails) availableCount() int {
++	if details.AvailableCount != nil {
++		return *details.AvailableCount
++	}
++	return details.AvailableCreditCount
++}
++
+ // openAIAutoResetCreditCandidate 仅在服务内部流转。上游卡 ID 不进入 API DTO、
+diff --git a/backend/internal/service/openai_quota_service.go b/backend/internal/service/openai_quota_service.go
+index ea3836ef5430799bf5d2a3aef4f2a7cd704f70bb..47fa75a4ecdd9f46be68479b06e980d5950a1ca5 100644
+--- a/backend/internal/service/openai_quota_service.go
++++ b/backend/internal/service/openai_quota_service.go
+@@ -131,6 +131,6 @@ type OpenAIQuotaResetResult struct {
+ 
+-// OpenAIQuotaService queries and consumes ChatGPT/Codex rate-limit reset credits
+-// for OpenAI OAuth accounts. It reuses the privacy client factory so all calls
+-// flow through the impersonated HTTP client (Cloudflare-friendly TLS fingerprint).
++// OpenAIQuotaService manages quota through the OAuth client or the account's
++// configured Codex API gateway.
+ type OpenAIQuotaService struct {
++	codexGateway         *OpenAIGatewayService
+ 	accountRepo          AccountRepository
+@@ -163,7 +163,21 @@ func NewOpenAIQuotaService(
+ 
+-// QueryUsage fetches the latest rate-limit/usage snapshot for the given OpenAI
+-// OAuth account. Returns infraerrors so the handler layer can map them to
+-// stable error codes / HTTP statuses.
++// QueryUsage fetches the account's usage windows and available reset credits.
+ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*OpenAIQuotaUsage, error) {
+-	accessToken, chatGPTAccountID, proxyURL, fedRAMP, err := s.prepareUpstreamCall(ctx, accountID)
++	account, err := s.loadQuotaAccount(ctx, accountID)
++	if err != nil {
++		return nil, err
++	}
++	if account.IsCodexAPI() {
++		usage, err := s.codexGateway.codexAPIUsage(ctx, account)
++		if err != nil {
++			return nil, err
++		}
++		details, err := s.codexGateway.codexAPIResetDetails(ctx, account)
++		if err != nil {
++			return nil, err
++		}
++		usage.RateLimitResetCredits = &OpenAIRateLimitResetCredits{AvailableCount: details.availableCount(), Credits: details.Credits}
++		return usage, nil
++	}
++	accessToken, chatGPTAccountID, proxyURL, fedRAMP, err := s.prepareOAuthQuotaCall(ctx, account)
+ 	if err != nil {
+@@ -389,2 +403,5 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
+ 		}
++		if acc == nil {
++			return nil, infraerrors.New(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
++		}
+ 		if acc.IsShadow() {
+@@ -392,2 +409,8 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
+ 		}
++		if acc.IsCodexAPI() && !targeted {
++			if err := scopedAccountAccess(ctx, s.accountRepo, acc, "openai.quota.reset", false); err != nil {
++				return nil, err
++			}
++			return s.codexGateway.resetCodexAPICredit(ctx, acc, redeemRequestID)
++		}
+ 	}
+@@ -464,4 +487,12 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
+ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID int64) (accessToken, chatGPTAccountID, proxyURL string, fedRAMP bool, err error) {
+-	if s == nil || s.accountRepo == nil || s.privacyClientFactory == nil {
+-		return "", "", "", false, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
++	account, err := s.loadQuotaAccount(ctx, accountID)
++	if err != nil {
++		return "", "", "", false, err
++	}
++	return s.prepareOAuthQuotaCall(ctx, account)
++}
++
++func (s *OpenAIQuotaService) loadQuotaAccount(ctx context.Context, accountID int64) (*Account, error) {
++	if s == nil || s.accountRepo == nil {
++		return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
+ 	}
+@@ -470,9 +501,16 @@ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID
+ 	if err != nil {
+-		return "", "", "", false, infraerrors.Newf(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found: %v", err)
++		return nil, infraerrors.Newf(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found: %v", err)
+ 	}
+ 	if account == nil {
+-		return "", "", "", false, infraerrors.New(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
++		return nil, infraerrors.New(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
+ 	}
+ 	if err := scopedAccountAccess(ctx, s.accountRepo, account, scopedAccountOperation(ctx, "openai.quota.read"), true); err != nil {
+-		return "", "", "", false, err
++		return nil, err
++	}
++	return account, nil
++}
++
++func (s *OpenAIQuotaService) prepareOAuthQuotaCall(ctx context.Context, account *Account) (accessToken, chatGPTAccountID, proxyURL string, fedRAMP bool, err error) {
++	if s.privacyClientFactory == nil {
++		return "", "", "", false, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
+ 	}
+diff --git a/backend/internal/service/wire.go b/backend/internal/service/wire.go
+index 90869b33cac2fe982ce54eb8ca68772d4ce69900..baaa338f1bb59a1724233fb7c731d05b305b8684 100644
+--- a/backend/internal/service/wire.go
++++ b/backend/internal/service/wire.go
+@@ -201,2 +201,3 @@ func ProvideOpenAIQuotaService(
+ 	service.agentIdentityWS = openAIGatewayService
++	service.codexGateway = openAIGatewayService
+ 	return service
+diff --git a/frontend/src/components/account/AccountUsageCell.vue b/frontend/src/components/account/AccountUsageCell.vue
+index aefa314a4deec89076f9d88a9135e982931aaf42..fae42655866fa45dd37409c8b74a4c3205069725 100644
+--- a/frontend/src/components/account/AccountUsageCell.vue
++++ b/frontend/src/components/account/AccountUsageCell.vue
+@@ -128,2 +128,7 @@
+     <template v-else-if="isCodexAPI">
++      <OpenAIQuotaResetCell
++        :account="account"
++        @account-updated="handleQuotaResetAccountUpdated"
++        @reset-completed="loadUsage({ source: 'active', bypassCache: true })"
++      />
+       <div v-if="loading" class="h-3 w-24 animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+diff --git a/frontend/src/components/account/OpenAIQuotaResetCell.vue b/frontend/src/components/account/OpenAIQuotaResetCell.vue
+index 60a8465634e73bee8d1a3ed1c1e7de517ec8f766..60f3c125bbb4bfef5e78b49db739d0297e5fc585 100644
+--- a/frontend/src/components/account/OpenAIQuotaResetCell.vue
++++ b/frontend/src/components/account/OpenAIQuotaResetCell.vue
+@@ -67,2 +67,3 @@
+         data-testid="codex-credits"
++        v-if="!isCodexAPI"
+         class="inline-flex max-w-full items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 transition-colors hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-emerald-400 dark:hover:bg-emerald-900/30"
+@@ -75,3 +76,3 @@
+       </button>
+-      <OpenAIReferralCell :account="account" />
++      <OpenAIReferralCell v-if="!isCodexAPI" :account="account" />
+     </div>
+@@ -201,2 +202,3 @@ const emit = defineEmits<{
+   'account-updated': [account: Account]
++  'reset-completed': []
+ }>()
+@@ -205,4 +207,4 @@ const { t } = useI18n()
+ 
+-// Visible only for OpenAI OAuth accounts.
+-const visible = computed(() => props.account.platform === 'openai' && props.account.type === 'oauth')
++const isCodexAPI = computed(() => props.account.platform === 'openai' && props.account.type === 'codex-api')
++const visible = computed(() => isCodexAPI.value || (props.account.platform === 'openai' && props.account.type === 'oauth'))
+ 
+@@ -292,2 +294,3 @@ const autoResetStateClass = computed(() => {
+ const readCachedResetCredits = (account: Account): OpenAIQuotaUsage | null => {
++  if (account.type === 'codex-api') return null
+   const cached = account.extra?.codex_reset_credit_snapshot
+@@ -459,2 +462,6 @@ const handleQuery = async () => {
+     if (props.account.id !== accountID) return
++    if (isCodexAPI.value) {
++      cachedData.value = null
++      data.value = null
++    }
+     error.value = extractErrorMessage(e)
+@@ -502,2 +509,3 @@ const confirmReset = async () => {
+     if (result.account) emit('account-updated', result.account)
++    emit('reset-completed')
+ 
+@@ -516,2 +524,6 @@ const confirmReset = async () => {
+     if (props.account.id !== accountID) return
++    if (isCodexAPI.value) {
++      cachedData.value = null
++      data.value = null
++    }
+     error.value = extractErrorMessage(e)
+diff --git a/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts b/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
+index dde3609fd4c09f4f5e7863fd82ef6f23e13112f6..8560d6d1949281fae1fc59c7c23bd7602e461aae 100644
+--- a/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
++++ b/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
+@@ -333,3 +333,3 @@ describe('AccountUsageCell', () => {
+ 
+-  it('loads Codex API subscription windows without OAuth reset controls', async () => {
++  it('loads Codex API subscription windows with the manual reset control', async () => {
+     getUsage.mockResolvedValue({
+@@ -364,3 +364,3 @@ describe('AccountUsageCell', () => {
+     expect(wrapper.text()).toContain('67%')
+-    expect(wrapper.findComponent({ name: 'OpenAIQuotaResetCell' }).exists()).toBe(false)
++    expect(wrapper.getComponent({ name: 'OpenAIQuotaResetCell' }).props('account').type).toBe('codex-api')
+ 
+@@ -370,2 +370,5 @@ describe('AccountUsageCell', () => {
+     expect(getUsage).toHaveBeenLastCalledWith(9100)
++    wrapper.getComponent({ name: 'OpenAIQuotaResetCell' }).vm.$emit('reset-completed')
++    await flushPromises()
++    expect(getUsage).toHaveBeenLastCalledWith(9100, 'active', true)
+     wrapper.unmount()
+@@ -402,3 +405,3 @@ describe('AccountUsageCell', () => {
+     expect(getUsage).toHaveBeenCalledWith(9102)
+-    expect(wrapper.text()).toBe('-')
++    expect(wrapper.text()).toContain('-')
+     expect(wrapper.findComponent({ name: 'UsageProgressBar' }).exists()).toBe(false)
+diff --git a/frontend/src/components/account/__tests__/OpenAIQuotaResetCell.spark_shadow.spec.ts b/frontend/src/components/account/__tests__/OpenAIQuotaResetCell.spark_shadow.spec.ts
+index 53101d8f926771540e658540272542bce20e4d27..12b712da8511f72336ab41eca5ab8e08f8f4bfa6 100644
+--- a/frontend/src/components/account/__tests__/OpenAIQuotaResetCell.spark_shadow.spec.ts
++++ b/frontend/src/components/account/__tests__/OpenAIQuotaResetCell.spark_shadow.spec.ts
+@@ -68,2 +68,23 @@ beforeEach(() => {
+ 
++it('requires a live Codex API count and confirmation, and disables reset after denial', async () => {
++  const wrapper = mount(OpenAIQuotaResetCell, { props: { account: makeAccount({ type: 'codex-api' }) } })
++  expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
++  vi.mocked(refreshOpenAIQuota).mockResolvedValueOnce({
++    fetched_at: 1, cache_persisted: true, credits_cache_persisted: true,
++    rate_limit_reset_credits: { available_count: 1 },
++  })
++  await wrapper.get('button').trigger('click')
++  await flushPromises()
++  await resetButton(wrapper).trigger('click')
++  expect(wrapper.getComponent(ConfirmDialog).props('show')).toBe(true)
++  expect(resetOpenAIQuota).not.toHaveBeenCalled()
++  vi.mocked(resetOpenAIQuota).mockRejectedValueOnce(new Error('gateway denied access (403)'))
++  wrapper.getComponent(ConfirmDialog).vm.$emit('confirm')
++  await flushPromises()
++  expect(resetOpenAIQuota).toHaveBeenCalledTimes(1)
++  expect(wrapper.text()).toContain('403')
++  expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
++  wrapper.unmount()
++})
++
+ describe('OpenAIQuotaResetCell — Codex 点数', () => {
