@@ -1322,8 +1322,8 @@ index b27f20ece3144df0516925985a02c8b1827a4ade..e0215308abab56256ecffc790d3e329d
 +		applyGrokCLIProxyHeaders(req)
 +	}
  
-@@ -220,3 +223,5 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
- 	client := s.httpClientForUpstreamRequest(entry.client, req)
+@@ -221,3 +224,5 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
+ 	client = s.httpClientWithGzip(client)
 -	client = httpClientWithGrokAccessDeniedFallback(client)
 +	if profile != service.HTTPUpstreamProfileRaw {
 +		client = httpClientWithGrokAccessDeniedFallback(client)

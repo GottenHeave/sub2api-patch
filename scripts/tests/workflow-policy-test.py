@@ -17,6 +17,15 @@ RELEASE = (ROOT / ".github/workflows/auto-release.yml").read_text()
 
 
 class WorkflowPolicyTest(unittest.TestCase):
+    def test_raw_profile_patch_preserves_upstream_gzip_wrapper(self) -> None:
+        patch = next((ROOT / 'patches/cur').glob('0017-*.patch')).read_text()
+        anchor = ' \tclient = s.httpClientWithGzip(client)\n'
+        self.assertIn(anchor, patch)
+        hunk = patch.split(anchor, 1)[1].split('@@', 1)[0]
+        self.assertIn('+\tif profile != service.HTTPUpstreamProfileRaw {', hunk)
+        self.assertIn('+\t\tclient = httpClientWithGrokAccessDeniedFallback(client)', hunk)
+        self.assertIn(' \tresp, err := doUpstreamRequest(client, req, s.upstreamDrainTimeout())', hunk)
+
     def test_realtime_forwarding_preserves_attempt_context(self) -> None:
         patch = next((ROOT / 'patches/cur').glob('0007-*.patch')).read_text()
         for method in ('ProxyResponsesWebSocketFromClient', 'ProxyRealtimeWebSocketFromClient'):
