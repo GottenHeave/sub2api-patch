@@ -66,6 +66,27 @@ beforeEach(() => {
   vi.mocked(resetOpenAIQuota).mockReset()
 })
 
+it('requires a live Codex API count and confirmation, and disables reset after denial', async () => {
+  const wrapper = mount(OpenAIQuotaResetCell, { props: { account: makeAccount({ type: 'codex-api' }) } })
+  expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+  vi.mocked(refreshOpenAIQuota).mockResolvedValueOnce({
+    fetched_at: 1, cache_persisted: true, credits_cache_persisted: true,
+    rate_limit_reset_credits: { available_count: 1 },
+  })
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  await resetButton(wrapper).trigger('click')
+  expect(wrapper.getComponent(ConfirmDialog).props('show')).toBe(true)
+  expect(resetOpenAIQuota).not.toHaveBeenCalled()
+  vi.mocked(resetOpenAIQuota).mockRejectedValueOnce(new Error('gateway denied access (403)'))
+  wrapper.getComponent(ConfirmDialog).vm.$emit('confirm')
+  await flushPromises()
+  expect(resetOpenAIQuota).toHaveBeenCalledTimes(1)
+  expect(wrapper.text()).toContain('403')
+  expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+  wrapper.unmount()
+})
+
 describe('OpenAIQuotaResetCell — Codex 点数', () => {
   const points = (wrapper: ReturnType<typeof mount>) => wrapper.get('[data-testid="codex-credits"]')
   const balance = { has_credits: true, unlimited: false, balance: '12345678901234567890.0123' }
