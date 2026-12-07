@@ -331,7 +331,7 @@ describe('AccountUsageCell', () => {
     wrapper.unmount()
   })
 
-  it('loads Codex API subscription windows without OAuth reset controls', async () => {
+  it('loads Codex API subscription windows with the manual reset control', async () => {
     getUsage.mockResolvedValue({
       codex_api_quota: {
         fetched_at: 1793966400,
@@ -362,12 +362,15 @@ describe('AccountUsageCell', () => {
     expect(wrapper.text()).toContain('Codex Spark')
     expect(wrapper.text()).toContain('23%')
     expect(wrapper.text()).toContain('67%')
-    expect(wrapper.findComponent({ name: 'OpenAIQuotaResetCell' }).exists()).toBe(false)
+    expect(wrapper.getComponent({ name: 'OpenAIQuotaResetCell' }).props('account').type).toBe('codex-api')
 
     await wrapper.setProps({ manualRefreshToken: 1 })
     await flushPromises()
     expect(getUsage).toHaveBeenCalledTimes(2)
     expect(getUsage).toHaveBeenLastCalledWith(9100)
+    wrapper.getComponent({ name: 'OpenAIQuotaResetCell' }).vm.$emit('reset-completed')
+    await flushPromises()
+    expect(getUsage).toHaveBeenLastCalledWith(9100, 'active', true)
     wrapper.unmount()
   })
 
@@ -400,7 +403,7 @@ describe('AccountUsageCell', () => {
     })
     await flushPromises()
     expect(getUsage).toHaveBeenCalledWith(9102)
-    expect(wrapper.text()).toBe('-')
+    expect(wrapper.text()).toContain('-')
     expect(wrapper.findComponent({ name: 'UsageProgressBar' }).exists()).toBe(false)
     wrapper.unmount()
   })
