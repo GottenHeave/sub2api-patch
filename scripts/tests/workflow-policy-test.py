@@ -312,6 +312,14 @@ func observeUpstreamMessage() {
         self.assertIn("TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io", test_step)
         self.assertIn("make test-integration", test_step)
 
+    def test_preflight_and_release_build_both_architectures(self) -> None:
+        for workflow in (VALIDATION, RELEASE):
+            with self.subTest(workflow="validation" if workflow == VALIDATION else "release"):
+                setup, build = workflow.split("uses: docker/setup-buildx-action@", 1)
+                self.assertRegex(setup, r"uses: docker/setup-qemu-action@[^\n]+\n        with:\n(?:          [^\n]+\n)*?          platforms: arm64\n")
+                build_step = build.split("uses: docker/build-push-action@", 1)[1].split("\n      - name:", 1)[0]
+                self.assertIn("          platforms: linux/amd64,linux/arm64\n", build_step)
+
     def test_validation_and_release_builders_use_docker_hub_mirror(self) -> None:
         for workflow in (VALIDATION, RELEASE):
             buildx_step = workflow.split("- name: Set up Docker Buildx\n", 1)[1]

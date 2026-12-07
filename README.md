@@ -53,7 +53,10 @@ The validation gates are:
 - `golangci-lint` and format checks;
 - frontend frozen-lockfile install and upstream `make test-frontend`, including
   lint, typecheck, and critical Vitest tests; and
-- a non-publishing Docker Buildx build.
+- a non-publishing Docker Buildx build for `linux/amd64` and `linux/arm64`.
+
+New release images include both architectures under the same version tag and
+`latest-patch`.
 
 See [RELEASE_POLICY.md](RELEASE_POLICY.md) for mutation and collision behavior.
 
