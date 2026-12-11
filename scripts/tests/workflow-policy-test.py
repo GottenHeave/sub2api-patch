@@ -223,7 +223,7 @@ class WorkflowPolicyTest(unittest.TestCase):
             self.assertIn('firstClientMessage = accountScopedFirst', source)
             self.assertIn('"invalid websocket identity metadata", scopeErr)', source)
 
-    def test_audio_patch_preserves_antigravity_scopes(self) -> None:
+    def test_audio_patch_preserves_antigravity_and_forwarded_model_scopes(self) -> None:
         patch = next((ROOT / 'patches/cur').glob('0005-*.patch'))
         relative = 'backend/internal/service/model_rate_limit.go'
         with tempfile.TemporaryDirectory() as directory:
@@ -237,6 +237,9 @@ class WorkflowPolicyTest(unittest.TestCase):
             self.assertIn('keys = antigravityModelRateLimitKeys(a, modelKey)', source)
             self.assertNotIn('return antigravityModelRateLimitKeys(a, modelKey)', source)
             function = source.split('func (a *Account) modelRateLimitKeysForRequest', 1)[1]
+            self.assertIn('upstreamModel := canonicalOpenAIAccountSchedulingModel(a, requestedModel)', function)
+            self.assertIn('keys = append(keys, upstreamModel)', function)
+            self.assertIn('keys = appendModelRateLimitKey(keys, openAIImageGenerationRateLimitKey)', function)
             self.assertLess(function.index('keys = antigravityModelRateLimitKeys'),
                             function.index('for _, scope := range modelRateLimitExtraScopesFromContext'))
             self.assertIn('keys = appendModelRateLimitKey(keys, scope)', function)

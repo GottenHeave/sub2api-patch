@@ -12,7 +12,7 @@ Subject: [PATCH 05/11] feat: schedule resilient OpenAI audio transcriptions
  5 files changed, 1778 insertions(+), 5 deletions(-)
 
 diff --git a/backend/internal/service/model_rate_limit.go b/backend/internal/service/model_rate_limit.go
-index d76bc423fe366655923edb86e52864808dfa92fc..2fdf1976695f2c1a4dc283aee8da3c944e0b6853 100644
+index 2cb60dc4886a7e3ae5640f391d1dbbdec4d8d435..3535f468086264b52d8b867778639b16cfd02614 100644
 --- a/backend/internal/service/model_rate_limit.go
 +++ b/backend/internal/service/model_rate_limit.go
 @@ -20,2 +20,41 @@ const (
@@ -57,25 +57,28 @@ index d76bc423fe366655923edb86e52864808dfa92fc..2fdf1976695f2c1a4dc283aee8da3c94
 +}
 +
  // isRateLimitActiveForKey 检查指定 key 的限流是否生效
-@@ -87,8 +126,8 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
+@@ -170,5 +209,5 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
  	keys := []string{modelKey}
  	switch a.Platform {
  	case PlatformAntigravity:
 -		return antigravityModelRateLimitKeys(a, modelKey)
 +		keys = antigravityModelRateLimitKeys(a, modelKey)
  	case PlatformOpenAI:
+@@ -181,5 +220,5 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
+ 			}
+ 		}
 -		if openAIImageGenerationRateLimitApplies(ctx, requestedModel, modelKey) && modelKey != openAIImageGenerationRateLimitKey {
 -			keys = append(keys, openAIImageGenerationRateLimitKey)
 +		if openAIImageGenerationRateLimitApplies(ctx, requestedModel, modelKey) {
 +			keys = appendModelRateLimitKey(keys, openAIImageGenerationRateLimitKey)
  		}
-@@ -104,2 +143,5 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
+@@ -194,2 +233,5 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
  	}
 +	for _, scope := range modelRateLimitExtraScopesFromContext(ctx) {
 +		keys = appendModelRateLimitKey(keys, scope)
 +	}
  	return keys
-@@ -108,2 +150,15 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
+@@ -197,2 +239,15 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
  
 +func appendModelRateLimitKey(keys []string, key string) []string {
 +	key = strings.TrimSpace(key)
