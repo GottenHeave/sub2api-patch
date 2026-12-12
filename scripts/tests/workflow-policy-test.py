@@ -244,6 +244,26 @@ class WorkflowPolicyTest(unittest.TestCase):
                             function.index('for _, scope := range modelRateLimitExtraScopesFromContext'))
             self.assertIn('keys = appendModelRateLimitKey(keys, scope)', function)
 
+    def test_codex_billing_patch_preserves_relay_downgrade_policy(self) -> None:
+        patch = next((ROOT / 'patches/cur').glob('0018-*.patch'))
+        relative = 'backend/internal/service/service_tier_billing.go'
+        source = '''// final outbound tier while still exposing the observed value.
+func ResolveOpenAIServiceTierBilling(account *Account, requested, observed string) ServiceTierBillingResolution {
+	if account != nil && account.IgnoresOpenAIDefaultServiceTierDowngrade() && codexOAuthResponseTierIsNonAuthoritative(observed) {
+		return ServiceTierBillingResolution{
+			Requested: normalizeBillingServiceTier(requested),
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / relative
+            target.parent.mkdir(parents=True)
+            target.write_text(source)
+            subprocess.run(['git', 'init', '-q', directory], check=True)
+            result = subprocess.run(['git', 'apply', '--include=' + relative, str(patch)],
+                                    cwd=directory, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('(account.IgnoresOpenAIDefaultServiceTierDowngrade() || account.IsCodexAPI())'
+                          ' && codexOAuthResponseTierIsNonAuthoritative(observed)', target.read_text())
+
     def test_endpoint_body_errors_use_upstream_classifier(self) -> None:
         for prefix in ('0006-', '0008-'):
             patch = next((ROOT / 'patches/cur').glob(prefix + '*.patch')).read_text()

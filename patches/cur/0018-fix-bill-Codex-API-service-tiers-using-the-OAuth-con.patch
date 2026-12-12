@@ -152,19 +152,13 @@ index 8702119f88a31e31a8bfdfb62a04d519032e67ff..a5bb5199d9cfd2d777f53ab35089cff1
 +	return usageRepo.lastLog, billingRepo.lastCmd
 +}
 diff --git a/backend/internal/service/service_tier_billing.go b/backend/internal/service/service_tier_billing.go
-index 6bf74ea01e9b21b9a69cec4c89f8629e9d6faf98..ee2634820cc55bc21af0505ba94bb457e1723d4d 100644
+index a88deda8c6f936ddb570d90955b0c6342a8064ba..6bc4025e031846e6a477d13219643cd841c9915d 100644
 --- a/backend/internal/service/service_tier_billing.go
 +++ b/backend/internal/service/service_tier_billing.go
-@@ -62,7 +62,8 @@ func serviceTierCostRank(tier string) (rank int, known bool) {
- // selected credential. Public OpenAI API responses declare the actual tier and
--// may lower billing. The private ChatGPT Codex endpoint does not: it commonly
--// reports default for effective Fast turns, so OAuth-like credentials retain
--// the final outbound tier while still exposing the observed value.
-+// may lower billing. The ChatGPT/Codex Responses contract does not: it commonly
-+// reports default for effective Fast turns, so OAuth-like and dedicated Codex
-+// API credentials retain the final outbound tier while still exposing the
-+// observed value.
+@@ -69,4 +69,5 @@ func serviceTierCostRank(tier string) (rank int, known bool) {
+ // final outbound tier while still exposing the observed value.
++// Dedicated Codex API accounts follow the same response-tier contract.
  func ResolveOpenAIServiceTierBilling(account *Account, requested, observed string) ServiceTierBillingResolution {
--	if account != nil && account.IsOpenAIOAuthLike() && codexOAuthResponseTierIsNonAuthoritative(observed) {
-+	if account != nil && (account.IsOpenAIOAuthLike() || account.IsCodexAPI()) && codexOAuthResponseTierIsNonAuthoritative(observed) {
+-	if account != nil && account.IgnoresOpenAIDefaultServiceTierDowngrade() && codexOAuthResponseTierIsNonAuthoritative(observed) {
++	if account != nil && (account.IgnoresOpenAIDefaultServiceTierDowngrade() || account.IsCodexAPI()) && codexOAuthResponseTierIsNonAuthoritative(observed) {
  		return ServiceTierBillingResolution{
