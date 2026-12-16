@@ -221,7 +221,7 @@ index 741379e63169a262aef4c3b82965fc8f772f2178..3523971a70446e845c9aac57b3aa28fa
 +				}
  				turnRequestedModel := reqModel
 @@ -2984,3 +3037,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
- 		for {
+ 			resetCyberTurnBodies(wsFirstMessage)
 -			err := h.gatewayService.ProxyResponsesWebSocketFromClient(wsAttemptCtx, c, wsConn, account, token, wsFirstMessage, hooks)
 +			var err error
 +			if opts.Realtime {

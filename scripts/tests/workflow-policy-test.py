@@ -17,6 +17,27 @@ RELEASE = (ROOT / ".github/workflows/auto-release.yml").read_text()
 
 
 class WorkflowPolicyTest(unittest.TestCase):
+    def test_realtime_dispatch_preserves_per_attempt_turn_body_reset(self) -> None:
+        patch = next((ROOT / 'patches/cur').glob('0007-*.patch')).read_text()
+        hunk = next(h for h in re.findall(r'(?ms)^@@ .*?(?=^@@ |^diff --git |\Z)', patch)
+                    if '+\t\t\t\terr = h.gatewayService.ProxyRealtimeWebSocketFromClient' in h)
+        relative = 'backend/internal/handler/openai_gateway_handler.go'
+        source = ('\t\tfor {\n\t\t\tresetCyberTurnBodies(wsFirstMessage)\n'
+                  '\t\t\terr := h.gatewayService.ProxyResponsesWebSocketFromClient(wsAttemptCtx, c, wsConn, account, token, wsFirstMessage, hooks)\n'
+                  '\t\t\tif err == nil {\n')
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / relative
+            target.parent.mkdir(parents=True)
+            target.write_text(source)
+            subprocess.run(['git', 'init', '-q', directory], check=True)
+            result = subprocess.run(['git', 'apply', '-'], input=f'--- a/{relative}\n+++ b/{relative}\n{hunk}',
+                                    cwd=directory, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            before, after = target.read_text().split('if opts.Realtime {')
+            self.assertIn('resetCyberTurnBodies(wsFirstMessage)', before)
+            for method in ('ProxyRealtimeWebSocketFromClient', 'ProxyResponsesWebSocketFromClient'):
+                self.assertIn(method + '(wsAttemptCtx,', after)
+
     def test_raw_profile_patch_preserves_upstream_gzip_wrapper(self) -> None:
         patch = next((ROOT / 'patches/cur').glob('0017-*.patch')).read_text()
         anchor = ' \tclient = s.httpClientWithGzip(client)\n'
@@ -48,8 +69,10 @@ class WorkflowPolicyTest(unittest.TestCase):
 
     def test_prompt_patch_uses_request_view_context(self) -> None:
         patch = next((ROOT / 'patches/cur').glob('0011-*.patch')).read_text()
-        self.assertIn(' \tinstructionsEmpty := requestView.InstructionsEmpty\n', patch)
-        self.assertIn('&& !hasOpenAICodexExplicitSystemPromptBody(body)', patch)
+        decision = ('synthesize := requestView.InstructionsEmpty && account.UsesOpenAICodexProtocol()'
+                    ' && !compatMessagesBridge && !nativeCNResponses')
+        self.assertIn(f'+\t{decision} && !hasOpenAICodexExplicitSystemPromptBody(body)\n'
+                      ' \tcacheableDefault := synthesize && !isCompactRequest', patch)
 
     def test_codex_gateway_uses_current_user_slot_helper(self) -> None:
         patch = next((ROOT / 'patches/cur').glob('0017-*.patch')).read_text()
