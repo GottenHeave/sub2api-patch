@@ -1599,6 +1599,36 @@ index 3f545b22ecf7f8ad7e6e42366be6a8545e86396a..988e4c6ed574b15cd0ea0e47123a3f6d
 -			OpenAIGateway: &handler.OpenAIGatewayHandler{},
 +			OpenAIGateway: newOrdinaryRoutesOpenAIHandler(cfg),
  			AsyncImage:    handler.NewAsyncImageHandler(nil, nil),
+diff --git a/backend/internal/server/routes/gateway_video_read_test.go b/backend/internal/server/routes/gateway_video_read_test.go
+index ce5014929e8a393fbe089cdcaaabe7ab724de8f8..dff0a7651bcb325c41be1e3ebd9200f726b9e69c 100644
+--- a/backend/internal/server/routes/gateway_video_read_test.go
++++ b/backend/internal/server/routes/gateway_video_read_test.go
+@@ -11,4 +11,5 @@ import (
+ 	"net/http"
+ 	"net/http/httptest"
++	"slices"
+ 	"strings"
+ 	"sync"
+@@ -166,4 +167,19 @@ func (r *videoRouteAccountRepo) GetByIDs(_ context.Context, ids []int64) ([]*ser
+ }
+ 
++func (r *videoRouteAccountRepo) ListAllWithFilters(_ context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, error) {
++	if platform != "" || accountType != "" || status != "" || search != "" || privacyMode != "" || groupID <= 0 {
++		return nil, fmt.Errorf("video route fixture only supports group membership queries")
++	}
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	var members []service.Account
++	for _, acc := range r.accounts {
++		if slices.Contains(acc.GroupIDs, groupID) {
++			members = append(members, acc)
++		}
++	}
++	return r.cloneAccounts(members), nil
++}
++
+ func (r *videoRouteAccountRepo) ListSchedulable(context.Context) ([]service.Account, error) {
+ 	return r.cloneAccounts(r.schedulable()), nil
 diff --git a/backend/internal/service/account.go b/backend/internal/service/account.go
 index 8899c2d70d3a093ddd782bfd8f758f960aa09d28..6bb6392c794f94588356d62062cd8b9d65ce9331 100644
 --- a/backend/internal/service/account.go
