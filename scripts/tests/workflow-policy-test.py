@@ -17,6 +17,30 @@ RELEASE = (ROOT / ".github/workflows/auto-release.yml").read_text()
 
 
 class WorkflowPolicyTest(unittest.TestCase):
+    def test_transcription_and_realtime_preserve_upstream_file_route(self) -> None:
+        relative = 'backend/internal/server/routes/prompt_audit_route_coverage_test.go'
+        upstream = ('\texcluded := map[string]string{\n'
+                    '\t\t"/messages/count_tokens":     "tokenization only; it does not execute a model request",\n'
+                    '\t\t"/images/batches/:id/cancel": "control-plane cancellation with no user prompt",\n'
+                    '\t\t"/stt":                       "speech transcription is not a text-generation prompt",\n'
+                    '\t\t"/custom-voices":             "voice profile management has no model prompt",\n'
+                    '\t\t"/files":                     "temporary MP4 staging upload only; prompt inspection occurs on the referencing model request",\n'
+                    '\t}\n')
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / relative
+            target.parent.mkdir(parents=True)
+            target.write_text(upstream)
+            subprocess.run(['git', 'init', '-q', directory], check=True)
+            for prefix in ('0006', '0008'):
+                patch = next((ROOT / 'patches/cur').glob(prefix + '-*.patch'))
+                result = subprocess.run(['git', 'apply', '--include=' + relative, str(patch)],
+                                        cwd=directory, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            merged = target.read_text()
+            self.assertIn(upstream.splitlines()[-2], merged)
+            self.assertIn('"/audio/transcriptions":', merged)
+            self.assertIn('"/realtime/client_secrets":', merged)
+
     def test_realtime_dispatch_preserves_per_attempt_turn_body_reset(self) -> None:
         patch = next((ROOT / 'patches/cur').glob('0007-*.patch')).read_text()
         hunk = next(h for h in re.findall(r'(?ms)^@@ .*?(?=^@@ |^diff --git |\Z)', patch)

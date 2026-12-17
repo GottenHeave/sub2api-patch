@@ -4,11 +4,11 @@ Date: Wed, 2 Sep 2026 14:03:17 +0000
 Subject: [PATCH 06/11] feat: expose OpenAI audio transcription transport
 
 ---
- .../handler/openai_audio_transcriptions.go    | 304 ++++++++
+ .../handler/openai_audio_transcriptions.go    | 301 ++++++++
  .../openai_audio_transcriptions_test.go       | 698 ++++++++++++++++++
  backend/internal/server/routes/gateway.go     |  16 +
- .../prompt_audit_route_coverage_test.go       |   9 +-
- 4 files changed, 1023 insertions(+), 4 deletions(-)
+ .../prompt_audit_route_coverage_test.go       |   2 +
+ 4 files changed, 1017 insertions(+)
 
 diff --git a/backend/internal/handler/openai_audio_transcriptions.go b/backend/internal/handler/openai_audio_transcriptions.go
 new file mode 100644
@@ -1048,18 +1048,11 @@ index e2db4fb6fe120b13fb2da03ab8c8763c2f9430d5..233fe2a3f30b4ec531464249d53da9fc
 +	})
  	rootRoute(http.MethodPost, "/images/generations", bodyLimit, imagesHandler)
 diff --git a/backend/internal/server/routes/prompt_audit_route_coverage_test.go b/backend/internal/server/routes/prompt_audit_route_coverage_test.go
-index af4272cb897b8dd7629aa5d0e34c9f68ccda2a9e..0083c8b95544bbccad5652a8709c1b39e29cbe6a 100644
+index 34ab695763ebbb2e51fea2fa4cc7bbe850e9589f..0f0c34a0da8a3f4bc1811f6ef0ffaf0dc96164e2 100644
 --- a/backend/internal/server/routes/prompt_audit_route_coverage_test.go
 +++ b/backend/internal/server/routes/prompt_audit_route_coverage_test.go
-@@ -53,6 +53,7 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
+@@ -54,2 +54,4 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
  	excluded := map[string]string{
--		"/messages/count_tokens":     "tokenization only; it does not execute a model request",
--		"/images/batches/:id/cancel": "control-plane cancellation with no user prompt",
--		"/stt":                       "speech transcription is not a text-generation prompt",
--		"/custom-voices":             "voice profile management has no model prompt",
-+		"/messages/count_tokens":                "tokenization only; it does not execute a model request",
-+		"/images/batches/:id/cancel":            "control-plane cancellation with no user prompt",
-+		"/stt":                                  "speech transcription is not a text-generation prompt",
-+		"/audio/transcriptions":                 "speech transcription is forwarded outside the Codex Chat and Responses transformers",
-+		"/custom-voices":                        "voice profile management has no model prompt",
- 	}
++		"/audio/transcriptions": "speech transcription is forwarded outside the Codex Chat and Responses transformers",
++
+ 		"/messages/count_tokens":     "tokenization only; it does not execute a model request",

@@ -5,14 +5,14 @@ Subject: [PATCH 08/11] feat: proxy OpenAI realtime REST endpoints
 
 ---
  backend/internal/handler/endpoint.go          |  41 ++
- .../internal/handler/openai_realtime_calls.go | 242 ++++++++
+ .../internal/handler/openai_realtime_calls.go | 239 ++++++++
  .../handler/openai_realtime_calls_test.go     | 338 +++++++++++
  backend/internal/server/routes/gateway.go     |  30 +-
  .../internal/server/routes/gateway_test.go    |  29 +
- .../prompt_audit_route_coverage_test.go       |  10 +
+ .../prompt_audit_route_coverage_test.go       |  11 +
  .../internal/service/openai_realtime_calls.go | 512 +++++++++++++++++
  .../service/openai_realtime_calls_test.go     | 541 ++++++++++++++++++
- 8 files changed, 1742 insertions(+), 1 deletion(-)
+ 8 files changed, 1740 insertions(+), 1 deletion(-)
 
 diff --git a/backend/internal/handler/endpoint.go b/backend/internal/handler/endpoint.go
 index 8ee8928b2540bdb8d3712a4318f64d7767f2b5cc..80ad3e686ce6474dfc7c951ee1f7486c6c822dee 100644
@@ -737,10 +737,12 @@ index 03f4b97fcc0d4dc8ae2fdfe10cccc3c1bae707ca..3f545b22ecf7f8ad7e6e42366be6a854
 +
  func TestGatewayRoutesAsyncImagesPathsAreRegistered(t *testing.T) {
 diff --git a/backend/internal/server/routes/prompt_audit_route_coverage_test.go b/backend/internal/server/routes/prompt_audit_route_coverage_test.go
-index 0083c8b95544bbccad5652a8709c1b39e29cbe6a..f954e135142f467ec400f2b199789e1e4a41a10f 100644
+index 0f0c34a0da8a3f4bc1811f6ef0ffaf0dc96164e2..149d3b51702b0dcc3dd5e2c1e91d9aae389719ae 100644
 --- a/backend/internal/server/routes/prompt_audit_route_coverage_test.go
 +++ b/backend/internal/server/routes/prompt_audit_route_coverage_test.go
-@@ -59,1 +59,11 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
+@@ -55,3 +55,14 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
+ 		"/audio/transcriptions": "speech transcription is forwarded outside the Codex Chat and Responses transformers",
+ 
 +		"/realtime/client_secrets":              "realtime control request is forwarded outside the Codex Chat and Responses transformers",
 +		"/realtime/translations/client_secrets": "realtime translation control request is forwarded outside the Codex Chat and Responses transformers",
 +		"/realtime/calls":                       "realtime call request is forwarded outside the Codex Chat and Responses transformers",
@@ -751,7 +753,8 @@ index 0083c8b95544bbccad5652a8709c1b39e29cbe6a..f954e135142f467ec400f2b199789e1e
 +		"/realtime/calls/:call_id/reject":       "realtime call control request is forwarded outside the Codex Chat and Responses transformers",
 +		"/realtime/sessions":                    "realtime session request is forwarded outside the Codex Chat and Responses transformers",
 +		"/realtime/transcription_sessions":      "realtime transcription session request is forwarded outside the Codex Chat and Responses transformers",
- 	}
++
+ 		"/messages/count_tokens":     "tokenization only; it does not execute a model request",
 diff --git a/backend/internal/service/openai_realtime_calls.go b/backend/internal/service/openai_realtime_calls.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..64a7713d2b675c6d1de00f5e407639029b08c93c
