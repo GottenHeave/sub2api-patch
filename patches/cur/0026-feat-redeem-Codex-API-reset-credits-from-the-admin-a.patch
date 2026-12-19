@@ -5,16 +5,16 @@ Subject: [PATCH 26/26] feat: redeem Codex API reset credits from the admin
  account row
 
 ---
- .../service/account_usage_codex_api.go        | 94 +++++++++++++++++--
- .../service/account_usage_codex_api_test.go   | 69 ++++++++++++++
- .../service/openai_quota_reset_credits.go     |  7 ++
- .../internal/service/openai_quota_service.go  | 62 +++++++++---
- backend/internal/service/wire.go              |  1 +
- .../components/account/AccountUsageCell.vue   |  5 +
- .../account/OpenAIQuotaResetCell.vue          | 18 +++-
- .../__tests__/AccountUsageCell.spec.ts        |  9 +-
- .../OpenAIQuotaResetCell.spark_shadow.spec.ts | 21 +++++
- 9 files changed, 258 insertions(+), 28 deletions(-)
+ ...account_usage_codex_api.go | 94 ++++++++-
+ ...nt_usage_codex_api_test.go | 69 ++++++
+ ...nai_quota_reset_credits.go |  7 +
+ .../openai_quota_service.go   | 58 ++++-
+ .../internal/service/wire.go  |  1 +
+ .../AccountUsageCell.vue      |  5 +
+ .../OpenAIQuotaResetCell.vue  | 18 +-
+ .../AccountUsageCell.spec.ts  |  9 +-
+ ...tCell.spark_shadow.spec.ts | 21 ++
+ 9 files changed, 257 insertions(+), 25 deletions(-)
 
 diff --git a/backend/internal/service/account_usage_codex_api.go b/backend/internal/service/account_usage_codex_api.go
 index 35a1b956ce882b33233185c7f99837717cf99587..8ede45d3ef6ed9d7f5f9128c5b86c4f707e4112f 100644
@@ -230,10 +230,10 @@ index b87e3fd0d1e2c2e8b96a4cd2df09c3b290df3efa..0596ca2dca0d9f6b346a1965aaa24532
 +
  // openAIAutoResetCreditCandidate 仅在服务内部流转。上游卡 ID 不进入 API DTO、
 diff --git a/backend/internal/service/openai_quota_service.go b/backend/internal/service/openai_quota_service.go
-index ea3836ef5430799bf5d2a3aef4f2a7cd704f70bb..47fa75a4ecdd9f46be68479b06e980d5950a1ca5 100644
+index 5aa820265f608f9a455cbf74a136e56140fcaa20..466392487c1361db13d26f51db530a61396f5a50 100644
 --- a/backend/internal/service/openai_quota_service.go
 +++ b/backend/internal/service/openai_quota_service.go
-@@ -131,6 +131,6 @@ type OpenAIQuotaResetResult struct {
+@@ -132,6 +132,6 @@ type OpenAIQuotaResetResult struct {
  
 -// OpenAIQuotaService queries and consumes ChatGPT/Codex rate-limit reset credits
 -// for OpenAI OAuth accounts. It reuses the privacy client factory so all calls
@@ -243,13 +243,8 @@ index ea3836ef5430799bf5d2a3aef4f2a7cd704f70bb..47fa75a4ecdd9f46be68479b06e980d5
  type OpenAIQuotaService struct {
 +	codexGateway         *OpenAIGatewayService
  	accountRepo          AccountRepository
-@@ -163,7 +163,21 @@ func NewOpenAIQuotaService(
- 
--// QueryUsage fetches the latest rate-limit/usage snapshot for the given OpenAI
--// OAuth account. Returns infraerrors so the handler layer can map them to
--// stable error codes / HTTP statuses.
-+// QueryUsage fetches the account's usage windows and available reset credits.
- func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*OpenAIQuotaUsage, error) {
+@@ -178,3 +178,19 @@ func (s *OpenAIQuotaService) RefreshUsage(ctx context.Context, accountID int64)
+ func (s *OpenAIQuotaService) queryUsage(ctx context.Context, accountID int64, refresh bool) (*OpenAIQuotaUsage, error) {
 -	accessToken, chatGPTAccountID, proxyURL, fedRAMP, err := s.prepareUpstreamCall(ctx, accountID)
 +	account, err := s.loadQuotaAccount(ctx, accountID)
 +	if err != nil {
@@ -269,13 +264,14 @@ index ea3836ef5430799bf5d2a3aef4f2a7cd704f70bb..47fa75a4ecdd9f46be68479b06e980d5
 +	}
 +	accessToken, chatGPTAccountID, proxyURL, fedRAMP, err := s.prepareOAuthQuotaCall(ctx, account)
  	if err != nil {
-@@ -389,2 +403,5 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
+@@ -450,2 +466,5 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
  		}
 +		if acc == nil {
 +			return nil, infraerrors.New(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
 +		}
  		if acc.IsShadow() {
-@@ -392,2 +409,8 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
+@@ -452,3 +471,9 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
+ 			return nil, ErrSparkShadowResetNotSupported
  		}
 +		if acc.IsCodexAPI() && !targeted {
 +			if err := scopedAccountAccess(ctx, s.accountRepo, acc, "openai.quota.reset", false); err != nil {
@@ -284,7 +280,7 @@ index ea3836ef5430799bf5d2a3aef4f2a7cd704f70bb..47fa75a4ecdd9f46be68479b06e980d5
 +			return s.codexGateway.resetCodexAPICredit(ctx, acc, redeemRequestID)
 +		}
  	}
-@@ -464,4 +487,12 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
+@@ -525,4 +550,12 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
  func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID int64) (accessToken, chatGPTAccountID, proxyURL string, fedRAMP bool, err error) {
 -	if s == nil || s.accountRepo == nil || s.privacyClientFactory == nil {
 -		return "", "", "", false, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
@@ -299,7 +295,7 @@ index ea3836ef5430799bf5d2a3aef4f2a7cd704f70bb..47fa75a4ecdd9f46be68479b06e980d5
 +	if s == nil || s.accountRepo == nil {
 +		return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
  	}
-@@ -470,9 +501,16 @@ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID
+@@ -531,9 +564,16 @@ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID
  	if err != nil {
 -		return "", "", "", false, infraerrors.Newf(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found: %v", err)
 +		return nil, infraerrors.Newf(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found: %v", err)
@@ -320,7 +316,7 @@ index ea3836ef5430799bf5d2a3aef4f2a7cd704f70bb..47fa75a4ecdd9f46be68479b06e980d5
 +		return "", "", "", false, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
  	}
 diff --git a/backend/internal/service/wire.go b/backend/internal/service/wire.go
-index 90869b33cac2fe982ce54eb8ca68772d4ce69900..baaa338f1bb59a1724233fb7c731d05b305b8684 100644
+index 445528ad60f8044b4ae8b29b812cb8c50f7cadc0..0e656171e9ae8255f1dc2c4782ae30cdd111913a 100644
 --- a/backend/internal/service/wire.go
 +++ b/backend/internal/service/wire.go
 @@ -201,2 +201,3 @@ func ProvideOpenAIQuotaService(
@@ -328,7 +324,7 @@ index 90869b33cac2fe982ce54eb8ca68772d4ce69900..baaa338f1bb59a1724233fb7c731d05b
 +	service.codexGateway = openAIGatewayService
  	return service
 diff --git a/frontend/src/components/account/AccountUsageCell.vue b/frontend/src/components/account/AccountUsageCell.vue
-index aefa314a4deec89076f9d88a9135e982931aaf42..fae42655866fa45dd37409c8b74a4c3205069725 100644
+index d77c6cfec4b2988586e824f737677a4df1b8c304..245cf81f130cf3262dea24f4294e22b2ec7b3309 100644
 --- a/frontend/src/components/account/AccountUsageCell.vue
 +++ b/frontend/src/components/account/AccountUsageCell.vue
 @@ -128,2 +128,7 @@
@@ -340,7 +336,7 @@ index aefa314a4deec89076f9d88a9135e982931aaf42..fae42655866fa45dd37409c8b74a4c32
 +      />
        <div v-if="loading" class="h-3 w-24 animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
 diff --git a/frontend/src/components/account/OpenAIQuotaResetCell.vue b/frontend/src/components/account/OpenAIQuotaResetCell.vue
-index 60a8465634e73bee8d1a3ed1c1e7de517ec8f766..60f3c125bbb4bfef5e78b49db739d0297e5fc585 100644
+index e0cbc4e4ef61a6e1729a7db8cbef5bb67cb34351..dd7f68c543ca778ec76c7c480497a1e95453eff9 100644
 --- a/frontend/src/components/account/OpenAIQuotaResetCell.vue
 +++ b/frontend/src/components/account/OpenAIQuotaResetCell.vue
 @@ -67,2 +67,3 @@
@@ -352,33 +348,33 @@ index 60a8465634e73bee8d1a3ed1c1e7de517ec8f766..60f3c125bbb4bfef5e78b49db739d029
 -      <OpenAIReferralCell :account="account" />
 +      <OpenAIReferralCell v-if="!isCodexAPI" :account="account" />
      </div>
-@@ -201,2 +202,3 @@ const emit = defineEmits<{
-   'account-updated': [account: Account]
+@@ -203,2 +204,3 @@ const emit = defineEmits<{
+   'account-error': [failure: { id: number; message: string }]
 +  'reset-completed': []
  }>()
-@@ -205,4 +207,4 @@ const { t } = useI18n()
+@@ -207,4 +209,4 @@ const { t } = useI18n()
  
 -// Visible only for OpenAI OAuth accounts.
 -const visible = computed(() => props.account.platform === 'openai' && props.account.type === 'oauth')
 +const isCodexAPI = computed(() => props.account.platform === 'openai' && props.account.type === 'codex-api')
 +const visible = computed(() => isCodexAPI.value || (props.account.platform === 'openai' && props.account.type === 'oauth'))
  
-@@ -292,2 +294,3 @@ const autoResetStateClass = computed(() => {
+@@ -294,2 +296,3 @@ const autoResetStateClass = computed(() => {
  const readCachedResetCredits = (account: Account): OpenAIQuotaUsage | null => {
 +  if (account.type === 'codex-api') return null
    const cached = account.extra?.codex_reset_credit_snapshot
-@@ -459,2 +462,6 @@ const handleQuery = async () => {
+@@ -461,2 +464,6 @@ const handleQuery = async () => {
      if (props.account.id !== accountID) return
 +    if (isCodexAPI.value) {
 +      cachedData.value = null
 +      data.value = null
 +    }
      error.value = extractErrorMessage(e)
-@@ -502,2 +509,3 @@ const confirmReset = async () => {
+@@ -511,2 +518,3 @@ const confirmReset = async () => {
      if (result.account) emit('account-updated', result.account)
 +    emit('reset-completed')
  
-@@ -516,2 +524,6 @@ const confirmReset = async () => {
+@@ -525,2 +533,6 @@ const confirmReset = async () => {
      if (props.account.id !== accountID) return
 +    if (isCodexAPI.value) {
 +      cachedData.value = null
@@ -411,10 +407,10 @@ index dde3609fd4c09f4f5e7863fd82ef6f23e13112f6..8560d6d1949281fae1fc59c7c23bd760
 +    expect(wrapper.text()).toContain('-')
      expect(wrapper.findComponent({ name: 'UsageProgressBar' }).exists()).toBe(false)
 diff --git a/frontend/src/components/account/__tests__/OpenAIQuotaResetCell.spark_shadow.spec.ts b/frontend/src/components/account/__tests__/OpenAIQuotaResetCell.spark_shadow.spec.ts
-index 53101d8f926771540e658540272542bce20e4d27..12b712da8511f72336ab41eca5ab8e08f8f4bfa6 100644
+index ed834f5a5dae2929efcd02e5df3d3d73db885f1d..cf763535fa0fd1ab8eefb124740323838e8bcf5b 100644
 --- a/frontend/src/components/account/__tests__/OpenAIQuotaResetCell.spark_shadow.spec.ts
 +++ b/frontend/src/components/account/__tests__/OpenAIQuotaResetCell.spark_shadow.spec.ts
-@@ -68,2 +68,23 @@ beforeEach(() => {
+@@ -97,2 +97,23 @@ describe('OpenAIQuotaResetCell — 额度查询认证错误', () => {
  
 +it('requires a live Codex API count and confirmation, and disables reset after denial', async () => {
 +  const wrapper = mount(OpenAIQuotaResetCell, { props: { account: makeAccount({ type: 'codex-api' }) } })

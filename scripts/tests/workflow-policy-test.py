@@ -17,6 +17,38 @@ RELEASE = (ROOT / ".github/workflows/auto-release.yml").read_text()
 
 
 class WorkflowPolicyTest(unittest.TestCase):
+    def test_quota_patch_extends_shared_refresh_path_and_account_events(self) -> None:
+        patch = next((ROOT / 'patches/cur').glob('0026-*.patch')).read_text()
+        quota = 'func (s *OpenAIQuotaService) queryUsage(ctx context.Context, accountID int64, refresh bool) (*OpenAIQuotaUsage, error) {'
+        event = "  'account-error': [failure: { id: number; message: string }]"
+        cases = [
+            ('backend/internal/service/openai_quota_service.go', '+\t\tusage, err := s.codexGateway.codexAPIUsage',
+             f'{quota}\n\taccessToken, chatGPTAccountID, proxyURL, fedRAMP, err := s.prepareUpstreamCall(ctx, accountID)\n\tif err != nil {{\n',
+             (quota, 'account.IsCodexAPI()', 's.prepareOAuthQuotaCall(ctx, account)')),
+            ('frontend/src/components/account/OpenAIQuotaResetCell.vue', "+  'reset-completed': []",
+             f"const emit = defineEmits<{{\n  'account-updated': [account: Account]\n{event}\n}}>()\n",
+             (event, "'account-updated':", "'reset-completed': []")),
+        ]
+        for relative, needle, source, expected in cases:
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as directory:
+                hunk = next(h for h in re.findall(r'(?ms)^@@ .*?(?=^@@ |^diff --git |\Z)', patch) if needle in h)
+                target = Path(directory) / relative
+                target.parent.mkdir(parents=True)
+                target.write_text(source)
+                result = subprocess.run(['git', 'apply', '-'], input=f'--- a/{relative}\n+++ b/{relative}\n{hunk}',
+                                        cwd=directory, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for fragment in expected:
+                    self.assertIn(fragment, target.read_text())
+
+    def test_codex_quota_reset_hunk_is_anchored_to_shadow_guard(self) -> None:
+        patch = next((ROOT / 'patches/cur').glob('0026-*.patch')).read_text()
+        hunk = next(h for h in re.findall(r'(?ms)^@@ .*?(?=^@@ |^diff --git |\Z)', patch)
+                    if '+\t\tif acc.IsCodexAPI() && !targeted {' in h)
+        before, after = hunk.split('+\t\tif acc.IsCodexAPI() && !targeted {')
+        self.assertIn(' \t\t\treturn nil, ErrSparkShadowResetNotSupported\n', before)
+        self.assertIn('scopedAccountAccess(ctx, s.accountRepo, acc, "openai.quota.reset", false)', after)
+
     def test_transcription_and_realtime_preserve_upstream_file_route(self) -> None:
         relative = 'backend/internal/server/routes/prompt_audit_route_coverage_test.go'
         upstream = ('\texcluded := map[string]string{\n'
