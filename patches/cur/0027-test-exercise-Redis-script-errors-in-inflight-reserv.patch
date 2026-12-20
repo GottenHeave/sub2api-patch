@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sub2api-patch automation <actions@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 08:18:56 +0000
+Subject: [PATCH] test: exercise Redis script errors in inflight reservations
+
+---
+ backend/internal/repository/billing_inflight_cache_test.go | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/backend/internal/repository/billing_inflight_cache_test.go b/backend/internal/repository/billing_inflight_cache_test.go
+index 2fd642fe389a9509c7185bf6d3a033606bb0c8c0..0c6fc7348daf83e5d45bd9d241b185bb8b655b03 100644
+--- a/backend/internal/repository/billing_inflight_cache_test.go
++++ b/backend/internal/repository/billing_inflight_cache_test.go
+@@ -204,8 +204,10 @@ func TestInflightReservation_ScriptErrorSurfaces(t *testing.T) {
+ 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
++	t.Cleanup(func() { _ = rdb.Close() })
+ 	cache := &billingCache{rdb: rdb}
+-	mr.Close()
++	zkey, _ := billingInflightKeys(1)
++	require.NoError(t, mr.Set(zkey, "not a sorted set"))
+ 	_, _, err := cache.ReserveInflightBalance(context.Background(), 1, "r", 1, 1, time.Second)
+ 	require.Error(t, err)
++	require.ErrorContains(t, err, "WRONGTYPE")
+ 	require.False(t, errors.Is(err, context.Canceled))
+-	_ = rdb.Close()
+ }

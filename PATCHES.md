@@ -59,6 +59,7 @@ Row 25 was added on 2026-11-17 as a temporary GPT-6.2 Sol/Astra import.
 | 24: Codex API subscription quota | Query the configured gateway and show subscription windows through existing account usage loading; keep public inference routes unchanged | Account usage service, shared transport builder, provider wiring, account usage UI/types/batch eligibility and tests | 10 | +359 / -3 |
 | 25: GPT-6.2 pricing regression | Verify Sol/Astra twelve-hour cache-write pricing with and without the pricing resolver; full model support is supplied by upstream | `service/openai_gpt62_downstream_test.go` | 1 | +31 / -0 |
 | 26: Codex API manual reset | Query reset credits and redeem one after administrator confirmation using the account's configured gateway | Account usage and quota services, admin account cells and tests | 9 | +258 / -28 |
+| 27: Inflight reservation error test | Assert that the reservation script propagates a Redis wrong-type error without relying on a released TCP port | Repository billing cache test | 1 | +4 / -2 |
 
 ## Behavior boundaries
 
