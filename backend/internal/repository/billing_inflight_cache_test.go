@@ -202,12 +202,14 @@ func TestInflightReservation_RedisDownFailsOpen(t *testing.T) {
 func TestInflightReservation_ScriptErrorSurfaces(t *testing.T) {
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
+	t.Cleanup(func() { _ = rdb.Close() })
 	cache := &billingCache{rdb: rdb}
-	mr.Close()
+	zkey, _ := billingInflightKeys(1)
+	require.NoError(t, mr.Set(zkey, "not a sorted set"))
 	_, _, err := cache.ReserveInflightBalance(context.Background(), 1, "r", 1, 1, time.Second)
 	require.Error(t, err)
+	require.ErrorContains(t, err, "WRONGTYPE")
 	require.False(t, errors.Is(err, context.Canceled))
-	_ = rdb.Close()
 }
 
 // 回归：原实现在 handler 返回时即释放预留，而计费（RecordUsage → 余额缓存扣减）是异步的，
