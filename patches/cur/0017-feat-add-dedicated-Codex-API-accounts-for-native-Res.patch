@@ -33,7 +33,7 @@ Subject: [PATCH 17/17] feat: add dedicated Codex API accounts for native
  .../account_quota_service_account_test.go    |   1 +
  backend/internal/service/account_service.go   |  20 +-
  .../service/account_test_codex_api.go         |  86 ++++++
- .../service/account_test_codex_api_test.go    |  86 ++++++
+ .../service/account_test_codex_api_test.go    |  90 ++++++
  .../internal/service/account_test_service.go  |   6 +
  backend/internal/service/admin_account.go     |  20 +-
  .../service/codex_api_billing_test.go         |  28 ++
@@ -60,7 +60,7 @@ Subject: [PATCH 17/17] feat: add dedicated Codex API accounts for native
  .../__tests__/AccountTestModal.spec.ts        |  34 +++
  .../components/common/PlatformTypeBadge.vue   |   2 +
  frontend/src/types/index.ts                   |   2 +-
- 55 files changed, 2448 insertions(+), 58 deletions(-)
+ 55 files changed, 2452 insertions(+), 58 deletions(-)
  create mode 100644 backend/internal/handler/admin/account_codex_api_test.go
  create mode 100644 backend/internal/handler/codex_api_gateway.go
  create mode 100644 backend/internal/handler/codex_api_gateway_test.go
@@ -1978,10 +1978,10 @@ index 0000000000000000000000000000000000000000..adddca73762ca9876d32b402c6167335
 +}
 diff --git a/backend/internal/service/account_test_codex_api_test.go b/backend/internal/service/account_test_codex_api_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..a9258cbf0296dc1b074bd8afd698922d1c51d168
+index 0000000000000000000000000000000000000000..6c521d900e9515a8271b05fa73beeb3e06763ff3
 --- /dev/null
 +++ b/backend/internal/service/account_test_codex_api_test.go
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,90 @@
 +package service
 +
 +import (
@@ -2021,7 +2021,9 @@ index 0000000000000000000000000000000000000000..a9258cbf0296dc1b074bd8afd698922d
 +		}
 +		require.NoError(t, json.NewDecoder(req.Body).Decode(&payload))
 +		forwardedModel = payload.Model
-+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"))}, nil
++		const delta = `data: {"type":"response.output_text.delta","delta":"probe reply"}` + "\n\n"
++		const completed = `data: {"type":"response.completed","response":{"status":"completed"}}` + "\n\n"
++		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(delta + completed))}, nil
 +	}})
 +	account := newCodexModelsAPIKeyTestAccount("https://models.example")
 +	account.Type = AccountTypeCodexAPI
@@ -2030,7 +2032,9 @@ index 0000000000000000000000000000000000000000..a9258cbf0296dc1b074bd8afd698922d
 +	recorder := httptest.NewRecorder()
 +	c, _ := gin.CreateTestContext(recorder)
 +	c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
-+	require.NoError(t, svc.TestAccountConnection(c, account.ID, "", "hello", ""))
++	err := svc.TestAccountConnection(c, account.ID, "", "hello", "")
++	require.Contains(t, recorder.Body.String(), `"type":"content","text":"probe reply"`)
++	require.NoError(t, err)
 +	require.Equal(t, model, forwardedModel)
 +	require.Contains(t, recorder.Body.String(), `"success":true`)
 +}
