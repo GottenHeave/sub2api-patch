@@ -30,6 +30,7 @@ Row 22 was added on 2026-10-05 to retain WebSocket handshake error bodies.
 Row 23 was added on 2026-10-19 for connection-local large-request HTTP bridging.
 Row 24 was added on 2026-11-06 for Codex API subscription quota in account usage.
 Row 25 was added on 2026-11-17 as a temporary GPT-6.2 Sol/Astra import.
+Row 28 was added on 2026-12-26.
 
 | Patch | Purpose | Affected scope | Files | Diff |
 | --- | --- | --- | ---: | ---: |
@@ -60,6 +61,7 @@ Row 25 was added on 2026-11-17 as a temporary GPT-6.2 Sol/Astra import.
 | 25: GPT-6.2 pricing regression | Verify Sol/Astra twelve-hour cache-write pricing with and without the pricing resolver; full model support is supplied by upstream | `service/openai_gpt62_downstream_test.go` | 1 | +31 / -0 |
 | 26: Codex API manual reset | Query reset credits and redeem one after administrator confirmation using the account's configured gateway | Account usage and quota services, admin account cells and tests | 9 | +258 / -28 |
 | 27: Inflight reservation error test | Assert that the reservation script propagates a Redis wrong-type error without relying on a released TCP port | Repository billing cache test | 1 | +4 / -2 |
+| 28: Codex API request body errors | Answer exhausted body buffering with 503 and Retry-After and an oversized decoded body with 413; log one line per rejected body | Dedicated handler and its test | 2 | +109 / -3 |
 
 ## Behavior boundaries
 
@@ -128,7 +130,7 @@ Row 25 was added on 2026-11-17 as a temporary GPT-6.2 Sol/Astra import.
 
 ## Applying selected capabilities
 
-Apply patches in numerical order. The complete series contains all 26 patches.
+Apply patches in numerical order. The complete series contains all 28 patches.
 For separate capabilities:
 
 - STT: 3, 4, 5, 6. Patch 3 supplies cached-token compatibility, not audio pricing.
@@ -172,7 +174,9 @@ For separate capabilities:
 - Patch 26 keeps reset-credit operations out of public inference routes. The
   gateway must permit the restricted usage, credit-list and consume endpoints.
   Refreshing the quota does not redeem a credit.
-  All 26 patches are applied; no automatic duplicate skipping is enabled.
+  All 28 patches are applied; no automatic duplicate skipping is enabled.
+- Patch 28 follows patch 27 and changes only how the dedicated handler reports
+  and logs request bodies it rejects.
 - GPT-6 Sol/Luna and Claude Opus 5.5 support now comes from upstream; the early
   downstream import is no longer needed.
 

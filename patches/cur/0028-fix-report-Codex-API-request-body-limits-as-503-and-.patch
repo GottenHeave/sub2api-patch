@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sub2api-patch automation <actions@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 20:24:59 +0000
+Subject: [PATCH 28/29] fix: report Codex API request body limits as 503 and
+ 413
+
+Answer 503 with Retry-After when body buffering capacity is exhausted, 413 when
+the decoded body is over the limit, and log one line per rejected body.
+---
+ backend/internal/handler/codex_api_gateway.go | 47 +++++++++++++-
+ .../handler/codex_api_gateway_test.go         | 65 ++++++++++++++++++-
+ 2 files changed, 109 insertions(+), 3 deletions(-)
+
+diff --git a/backend/internal/handler/codex_api_gateway.go b/backend/internal/handler/codex_api_gateway.go
+index c1b4959c04c46da7debe15793f17247f204b869a..47b83d0ba33235bea028f09648e724502045a0c4 100644
+--- a/backend/internal/handler/codex_api_gateway.go
++++ b/backend/internal/handler/codex_api_gateway.go
+@@ -5,2 +5,3 @@ import (
+ 	"context"
++	"errors"
+ 	"io"
+@@ -16,2 +17,3 @@ import (
+ 	"github.com/gin-gonic/gin"
++	"github.com/klauspost/compress/zstd"
+ 	"github.com/tidwall/gjson"
+@@ -52,2 +54,39 @@ func (h *OpenAIGatewayHandler) CodexAPIDispatch(c *gin.Context) {
+ 
++// rejectCodexAPIRequestBodyInspection answers a body that could not be decoded
++// for inspection. Exhausted buffering capacity is temporary, so it gets 503 with
++// Retry-After like the other gateway routes; a decoded body over the limit gets
++// 413; anything else stays 400.
++func (h *OpenAIGatewayHandler) rejectCodexAPIRequestBodyInspection(c *gin.Context, key *service.APIKey, target string, wireBytes, decodedBytes, limit int64, err error) {
++	var tooLarge *http.MaxBytesError
++	switch {
++	case errors.Is(err, pkghttputil.ErrRequestBodyMemoryBudget):
++		logCodexAPIRequestBodyFailure(c, key, target, "memory_budget", wireBytes, decodedBytes, limit, err)
++		c.Header("Retry-After", "1")
++		h.errorResponse(c, http.StatusServiceUnavailable, "service_unavailable", "Request body buffering capacity is exhausted; retry later")
++	case errors.As(err, &tooLarge) || errors.Is(err, zstd.ErrDecoderSizeExceeded) || (err == nil && decodedBytes > limit):
++		logCodexAPIRequestBodyFailure(c, key, target, "decoded_too_large", wireBytes, decodedBytes, limit, err)
++		h.errorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", "Decoded request body exceeds the size limit")
++	default:
++		cause := "decode"
++		if c.Request.Context().Err() != nil {
++			cause = "canceled"
++		}
++		logCodexAPIRequestBodyFailure(c, key, target, cause, wireBytes, decodedBytes, limit, err)
++		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Unable to inspect request body")
++	}
++}
++
++func logCodexAPIRequestBodyFailure(c *gin.Context, key *service.APIKey, target, cause string, wireBytes, decodedBytes, limit int64, err error) {
++	requestLogger(c, "handler.codex_api").Warn("codex_api.request_body_rejected",
++		zap.String("cause", cause),
++		zap.Int64("api_key_id", key.ID),
++		zap.String("target", target),
++		zap.String("content_encoding", c.GetHeader("Content-Encoding")),
++		zap.Int64("content_length", c.Request.ContentLength),
++		zap.Int64("wire_bytes", wireBytes),
++		zap.Int64("decoded_bytes", decodedBytes),
++		zap.Int64("limit_bytes", limit),
++		zap.Error(err))
++}
++
+ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIKey, accounts []service.Account, target string) {
+@@ -80,2 +119,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 		if err != nil || int64(len(raw)) > bodyLimit {
++			cause := "wire_too_large"
++			if err != nil {
++				cause = "read"
++			}
++			logCodexAPIRequestBodyFailure(c, key, target, cause, int64(len(raw)), 0, bodyLimit, err)
+ 			h.errorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", "Unable to read request body")
+@@ -88,3 +132,3 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 		if err != nil || int64(len(body)) > bodyLimit {
+-			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Unable to inspect request body")
++			h.rejectCodexAPIRequestBodyInspection(c, key, target, int64(len(raw)), int64(len(body)), bodyLimit, err)
+ 			return
+@@ -94,2 +138,3 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 		if err != nil {
++			logCodexAPIRequestBodyFailure(c, key, target, "invalid", int64(len(raw)), int64(len(body)), bodyLimit, err)
+ 			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Unable to inspect request body")
+diff --git a/backend/internal/handler/codex_api_gateway_test.go b/backend/internal/handler/codex_api_gateway_test.go
+index 69c6e74400b0e9926346ac95a2a0a96faeb8f8ad..5e16e5d7f08e061375b400736927fabc813a8858 100644
+--- a/backend/internal/handler/codex_api_gateway_test.go
++++ b/backend/internal/handler/codex_api_gateway_test.go
+@@ -15,2 +15,4 @@ import (
+ 	"github.com/Wei-Shaw/sub2api/internal/config"
++	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+ 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
+@@ -21,2 +23,4 @@ import (
+ 	"github.com/stretchr/testify/require"
++	"go.uber.org/zap"
++	"go.uber.org/zap/zaptest/observer"
+ )
+@@ -250,5 +254,5 @@ func TestCodexAPIRequestBodyLimits(t *testing.T) {
+ 		{"exact decoded ceiling", "/backend-api/codex/responses", 64 << 20, true, http.StatusUnprocessableEntity},
+-		{"exceeds decoded ceiling", "/backend-api/codex/responses", (64 << 20) + 1, true, http.StatusBadRequest},
++		{"exceeds decoded ceiling", "/backend-api/codex/responses", (64 << 20) + 1, true, http.StatusRequestEntityTooLarge},
+ 		{"compact keeps wire ceiling", "/v1/responses/compact", (16 << 20) + 1, false, http.StatusRequestEntityTooLarge},
+-		{"compact keeps decoded ceiling", "/v1/responses/compact", (16 << 20) + 1, true, http.StatusBadRequest},
++		{"compact keeps decoded ceiling", "/v1/responses/compact", (16 << 20) + 1, true, http.StatusRequestEntityTooLarge},
+ 		{"images keep wire ceiling", "/v1/images/generations", (16 << 20) + 1, false, http.StatusRequestEntityTooLarge},
+@@ -292,2 +296,59 @@ func TestCodexAPIRequestBodyLimits(t *testing.T) {
+ 
++func TestCodexAPIRequestBodyInspectionFailures(t *testing.T) {
++	jsonBody := func(size int) []byte {
++		body := bytes.Repeat([]byte{'x'}, size)
++		copy(body, `{"model":"gpt-5.1","input":"`)
++		copy(body[len(body)-2:], `"}`)
++		return body
++	}
++	zstdBody := func(body []byte) []byte {
++		encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
++		require.NoError(t, err)
++		defer func() { require.NoError(t, encoder.Close()) }()
++		return encoder.EncodeAll(body, nil)
++	}
++	for _, test := range []struct {
++		name       string
++		path       string
++		body       []byte
++		encoding   string
++		budget     int64
++		status     int
++		retryAfter string
++		message    string
++		cause      string
++	}{
++		{"exhausted buffering budget is retryable", "/backend-api/codex/responses", jsonBody(64 << 10), "", 16 << 10, http.StatusServiceUnavailable, "1", "Request body buffering capacity is exhausted; retry later", "memory_budget"},
++		{"decoded body over the limit", "/v1/responses/compact", zstdBody(jsonBody((16 << 20) + 1)), "zstd", 0, http.StatusRequestEntityTooLarge, "", "Decoded request body exceeds the size limit", "decoded_too_large"},
++		{"undecodable body", "/backend-api/codex/responses", []byte("not zstd"), "zstd", 0, http.StatusBadRequest, "", "Unable to inspect request body", "decode"},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			upstream := codexAPIHandlerUpstream{do: func(*http.Request) (*http.Response, error) {
++				t.Fatal("a rejected body must not reach the upstream")
++				return nil, nil
++			}}
++			router, _ := newCodexAPITimingFixture(t, "https://codex.example", upstream)
++			core, logs := observer.New(zap.WarnLevel)
++			ctx := logger.IntoContext(context.Background(), zap.New(core))
++			ctx, release := pkghttputil.WithRequestBodyMemoryBudget(ctx, pkghttputil.NewBodyMemoryBudget(test.budget))
++			defer release()
++			request := httptest.NewRequest(http.MethodPost, test.path, bytes.NewReader(test.body)).WithContext(ctx)
++			request.Header.Set("Content-Type", "application/json")
++			request.Header.Set("Content-Encoding", test.encoding)
++			writer := httptest.NewRecorder()
++			router.ServeHTTP(writer, request)
++
++			require.Equal(t, test.status, writer.Code, writer.Body.String())
++			require.Equal(t, test.retryAfter, writer.Header().Get("Retry-After"))
++			require.Contains(t, writer.Body.String(), test.message)
++			entries := logs.FilterMessage("codex_api.request_body_rejected").All()
++			require.Len(t, entries, 1)
++			fields := entries[0].ContextMap()
++			require.Equal(t, test.cause, fields["cause"])
++			require.Equal(t, int64(len(test.body)), fields["wire_bytes"])
++			require.Equal(t, service.CodexAPIRequestBodyLimit(test.path), fields["limit_bytes"])
++		})
++	}
++}
++
+ func TestCodexAPIStreamingUsageRecordsFirstToken(t *testing.T) {
