@@ -371,15 +371,56 @@ func ResolveOpenAIServiceTierBilling(account *Account, requested, observed strin
         relay = 'backend/internal/service/openai_ws_v2/passthrough_relay.go'
         # Upstream owns this implementation; replay must retain it unchanged.
         source = '''package openai_ws_v2
-func observeUpstreamMessage() {
-    turnTiming := state.activeTurn
-    if turnTiming != nil && turnTiming.firstTokenMs == nil && isTokenEvent(eventType) {
+
+func observeUpstreamMessage(
+    state *relayState,
+    message []byte,
+    startAt time.Time,
+    nowFn func() time.Time,
+    onUsageParseFailure func(eventType string, usageRaw string),
+) observedUpstreamEvent {
+    if state == nil || len(message) == 0 {
+        return observedUpstreamEvent{}
+    }
+    values := gjson.GetManyBytes(message, "type", "response.id", "response_id", "id")
+    eventType := strings.TrimSpace(values[0].String())
+    if eventType == "" {
+        return observedUpstreamEvent{}
+    }
+    responseID := strings.TrimSpace(values[1].String())
+    if responseID == "" {
+        responseID = strings.TrimSpace(values[2].String())
+    }
+    if responseID == "" && isTerminalEvent(eventType) {
+        responseID = strings.TrimSpace(values[3].String())
+    }
+    now := nowFn()
+
+    if state.firstTokenMs == nil && state.startsFirstToken(eventType, message) {
+        ms := int(now.Sub(startAt).Milliseconds())
+        if ms >= 0 {
+            state.firstTokenMs = &ms
+        }
+    }
+    parsedUsage := parseUsageAndAccumulate(state, message, eventType, onUsageParseFailure)
+    observed := observedUpstreamEvent{
+        eventType:  eventType,
+        responseID: responseID,
+        usage:      parsedUsage,
+    }
+    var turnTiming *relayTurnTiming
+    if responseID != "" {
+        turnTiming = openAIWSRelayGetOrInitTurnTiming(state, responseID, now)
+    } else {
+        turnTiming = state.activeTurn
+    }
+    if turnTiming != nil && turnTiming.firstTokenMs == nil && state.startsFirstToken(eventType, message) {
         ms := int(now.Sub(turnTiming.startAt).Milliseconds())
         if ms >= 0 {
             turnTiming.firstTokenMs = &ms
         }
     }
-}
+    observeRelayTurnResponseModel(turnTiming, firstRelayResponseModel(message), isTerminalEvent(eventType))
 '''
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / relay
@@ -389,6 +430,7 @@ func observeUpstreamMessage() {
             subprocess.run(['git', 'apply', '--include=' + relay, str(patch)],
                            cwd=directory, check=True, capture_output=True)
             self.assertEqual(target.read_text(), source)
+        self.assertNotIn('diff --git a/' + relay, patch.read_text())
         self.assertIn('TestObserveUpstreamMessage_FirstTokenWithoutResponseIDEachTurn',
                       patch.read_text())
 
