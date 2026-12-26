@@ -2,7 +2,9 @@ package handler
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -459,5 +461,344 @@ func TestCodexAPIWebSocketUsageRecordsPerTurnTiming(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("WebSocket usage was not recorded")
 		}
+	}
+}
+
+const codexAPIUsageLimitBody = `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"team"}}`
+
+type codexAPIReply struct {
+	status int
+	header http.Header
+	body   string
+	err    error
+}
+
+type codexAPIFailoverBody struct {
+	io.Reader
+	onClose func()
+}
+
+func (b codexAPIFailoverBody) Close() error {
+	b.onClose()
+	return nil
+}
+
+type codexAPIBoundResourceCache struct {
+	service.GatewayCache
+	accountID int64
+}
+
+func (c codexAPIBoundResourceCache) GetSessionAccountID(context.Context, int64, string) (int64, error) {
+	return c.accountID, nil
+}
+
+// codexAPIFailoverFixture is a group of Codex API accounts whose upstream
+// replies are scripted per account. events lists, in order, what happened to
+// each account's place, request and response body.
+type codexAPIFailoverFixture struct {
+	helperConcurrencyCacheStub
+	events    []string
+	full      map[int64]bool
+	broken    map[int64]bool
+	replies   map[int64]codexAPIReply
+	sent      [][]byte
+	queued    []int64
+	onSend    func(accountID int64)
+	onClose   func(accountID int64)
+	accounts  []service.Account
+	usage     chan *service.UsageLog
+	resources service.GatewayCache
+}
+
+func newCodexAPIFailoverFixture(accountIDs ...int64) *codexAPIFailoverFixture {
+	f := &codexAPIFailoverFixture{
+		helperConcurrencyCacheStub: helperConcurrencyCacheStub{userSeq: []bool{true}},
+		full:                       map[int64]bool{},
+		broken:                     map[int64]bool{},
+		replies:                    map[int64]codexAPIReply{},
+		usage:                      make(chan *service.UsageLog, 4),
+	}
+	for _, id := range accountIDs {
+		f.accounts = append(f.accounts, service.Account{ID: id, Platform: service.PlatformOpenAI, Type: service.AccountTypeCodexAPI, Status: service.StatusActive, Schedulable: true, Concurrency: 1, Priority: int(id), Credentials: map[string]any{"base_url": "https://codex.example", "api_key": "test-key"}})
+	}
+	return f
+}
+
+func (f *codexAPIFailoverFixture) record(event string, accountID int64) {
+	f.events = append(f.events, fmt.Sprintf("%s %d", event, accountID))
+}
+
+func (f *codexAPIFailoverFixture) AcquireAccountSlot(_ context.Context, accountID int64, _ int, _ string) (bool, error) {
+	if f.broken[accountID] {
+		return false, errors.New("slot store unavailable")
+	}
+	if f.full[accountID] {
+		f.record("full", accountID)
+		return false, nil
+	}
+	f.record("acquire", accountID)
+	return true, nil
+}
+
+func (f *codexAPIFailoverFixture) ReleaseAccountSlot(_ context.Context, accountID int64, _ string) error {
+	f.record("release", accountID)
+	return nil
+}
+
+type codexAPIFailoverUpstream struct {
+	service.HTTPUpstream
+	f *codexAPIFailoverFixture
+}
+
+func (u codexAPIFailoverUpstream) Do(r *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
+	f := u.f
+	f.record("send", accountID)
+	f.queued = append(f.queued, OpsErrorLogQueueLength())
+	if r.Body != nil {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		f.sent = append(f.sent, body)
+	}
+	if f.onSend != nil {
+		f.onSend(accountID)
+	}
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	reply, ok := f.replies[accountID]
+	if !ok {
+		return nil, fmt.Errorf("account %d must not be used", accountID)
+	}
+	if reply.err != nil {
+		return nil, reply.err
+	}
+	return &http.Response{StatusCode: reply.status, Header: reply.header.Clone(), Body: codexAPIFailoverBody{Reader: strings.NewReader(reply.body), onClose: func() {
+		f.record("close", accountID)
+		if f.onClose != nil {
+			f.onClose(accountID)
+		}
+	}}}, nil
+}
+
+// serve runs one request through the error logger and the gateway handler and
+// returns the response with the error rows that were queued.
+func (f *codexAPIFailoverFixture) serve(t *testing.T, request *http.Request) (*httptest.ResponseRecorder, []*service.OpsInsertErrorLogInput) {
+	t.Helper()
+	setupOpsErrorLogTestQueue(t, 8)
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	cfg.Default.RateMultiplier = 1
+	group := &service.Group{ID: 7, Platform: service.PlatformOpenAI, RateMultiplier: 1}
+	repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{group.ID: f.accounts}}
+	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billing.Stop)
+	gateway := service.NewOpenAIGatewayService(repo, &openAIWSUsageHandlerUsageLogRepoStub{created: f.usage}, nil, nil, nil, nil, f.resources, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, codexAPIFailoverUpstream{f: f}, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := &OpenAIGatewayHandler{cfg: cfg, gatewayService: gateway, billingCacheService: billing, opsService: ops, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(f), SSEPingFormatComment, 0)}
+	router := gin.New()
+	router.Use(OpsErrorLoggerMiddleware(ops))
+	router.Any("/v1/*path", func(c *gin.Context) {
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 1, GroupID: &group.ID, Group: group, User: &service.User{ID: 1}})
+		c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 1, Concurrency: 1})
+	}, h.CodexAPIDispatch)
+	writer := httptest.NewRecorder()
+	router.ServeHTTP(writer, request)
+
+	var rows []*service.OpsInsertErrorLogInput
+	for len(opsErrorLogQueue) > 0 {
+		rows = append(rows, (<-opsErrorLogQueue).entry)
+	}
+	require.Equal(t, 1, f.userReleaseCalls, "the user's place is released once")
+	return writer, rows
+}
+
+func newCodexAPIResponsesRequest(body string) *http.Request {
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	return request
+}
+
+func gzipCodexAPIBody(t *testing.T, body string) string {
+	t.Helper()
+	var wire bytes.Buffer
+	encoder := gzip.NewWriter(&wire)
+	_, err := encoder.Write([]byte(body))
+	require.NoError(t, err)
+	require.NoError(t, encoder.Close())
+	return wire.String()
+}
+
+func TestCodexAPIAllowanceErrorFailsOverToNextUsableAccount(t *testing.T) {
+	const completed = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n\n"
+	for _, test := range []struct {
+		name     string
+		encoding string
+		refusal  string
+	}{
+		{"error type", "", codexAPIUsageLimitBody},
+		{"error code", "", `{"error":{"type":"invalid_request_error","code":"insufficient_quota","message":"No quota"}}`},
+		{"compressed error", "gzip", codexAPIUsageLimitBody},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newCodexAPIFailoverFixture(1, 2, 3, 4, 5)
+			f.accounts[1].Schedulable = false
+			f.accounts[2].Extra = map[string]any{"quota_limit": 1.0, "quota_used": 1.0}
+			f.full[4] = true
+			refusal := test.refusal
+			header := http.Header{"X-First-Account": {"1"}}
+			if test.encoding != "" {
+				refusal = gzipCodexAPIBody(t, refusal)
+				header.Set("Content-Encoding", test.encoding)
+			}
+			f.replies[1] = codexAPIReply{status: http.StatusTooManyRequests, header: header, body: refusal}
+			f.replies[5] = codexAPIReply{status: http.StatusOK, header: http.Header{"Content-Type": {"text/event-stream"}}, body: completed}
+			wire := gzipCodexAPIBody(t, `{"model":"gpt-5.1","stream":true,"input":"hello"}`)
+			request := newCodexAPIResponsesRequest(wire)
+			request.Header.Set("Content-Encoding", "gzip")
+
+			writer, rows := f.serve(t, request)
+
+			require.Equal(t, http.StatusOK, writer.Code)
+			require.Equal(t, completed, writer.Body.String())
+			require.Empty(t, writer.Header().Get("X-First-Account"))
+			require.Empty(t, writer.Header().Get("Content-Encoding"))
+			require.Equal(t, [][]byte{[]byte(wire), []byte(wire)}, f.sent)
+			require.Equal(t, []string{
+				"acquire 1", "send 1", "close 1", "release 1",
+				"full 4",
+				"acquire 5", "send 5", "close 5", "release 5",
+			}, f.events)
+
+			require.Len(t, f.usage, 1)
+			usage := <-f.usage
+			require.EqualValues(t, 5, usage.AccountID)
+			require.Equal(t, 12, usage.InputTokens)
+
+			require.Equal(t, []int64{0, 1}, f.queued, "the error row must be queued before the second attempt")
+			require.Len(t, rows, 1)
+			require.EqualValues(t, 1, *rows[0].AccountID)
+			require.EqualValues(t, 7, *rows[0].GroupID)
+			require.Equal(t, http.StatusOK, rows[0].StatusCode)
+			require.Equal(t, http.StatusTooManyRequests, *rows[0].UpstreamStatusCode)
+			require.JSONEq(t, test.refusal, rows[0].ErrorBody)
+		})
+	}
+}
+
+func TestCodexAPIAllowanceErrorWithoutServingAccount(t *testing.T) {
+	first := codexAPIReply{status: http.StatusTooManyRequests, header: http.Header{"Content-Type": {"application/json"}, "X-Codex-Primary-Used-Percent": {"100"}}, body: codexAPIUsageLimitBody}
+	second := codexAPIReply{status: http.StatusTooManyRequests, header: http.Header{"X-Second": {"1"}}, body: `{"error":{"type":"usage_not_included"}}`}
+	for _, test := range []struct {
+		name      string
+		configure func(*codexAPIFailoverFixture)
+		want      codexAPIReply
+		events    []string
+		failovers int
+	}{
+		{"every account refuses", func(f *codexAPIFailoverFixture) {
+			f.replies[2], f.replies[3] = second, second
+		}, first, []string{"acquire 2", "send 2", "close 2", "release 2", "acquire 3", "send 3", "close 3", "release 3"}, 2},
+		{"remaining accounts are full", func(f *codexAPIFailoverFixture) {
+			f.full[2], f.full[3] = true, true
+		}, first, []string{"full 2", "full 3"}, 0},
+		{"place lookup fails", func(f *codexAPIFailoverFixture) {
+			f.broken[2] = true
+		}, first, nil, 0},
+		{"next account answers another error", func(f *codexAPIFailoverFixture) {
+			f.replies[2] = codexAPIReply{status: http.StatusBadRequest, body: `{"error":{"type":"invalid_request_error"}}`}
+		}, codexAPIReply{status: http.StatusBadRequest, body: `{"error":{"type":"invalid_request_error"}}`}, []string{"acquire 2", "send 2", "close 2", "release 2"}, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newCodexAPIFailoverFixture(1, 2, 3)
+			f.replies[1] = first
+			test.configure(f)
+
+			writer, rows := f.serve(t, newCodexAPIResponsesRequest(`{"model":"gpt-5.1"}`))
+
+			require.Equal(t, test.want.status, writer.Code)
+			require.Equal(t, test.want.body, writer.Body.String())
+			for _, name := range []string{"Content-Type", "X-Codex-Primary-Used-Percent", "X-Second"} {
+				require.Equal(t, test.want.header.Get(name), writer.Header().Get(name), name)
+			}
+			require.Equal(t, append([]string{"acquire 1", "send 1", "close 1", "release 1"}, test.events...), f.events)
+			require.Empty(t, f.usage)
+			require.Len(t, rows, test.failovers+1, "one row per failover and one for the error the client received")
+			require.Equal(t, test.want.status, rows[len(rows)-1].StatusCode)
+		})
+	}
+}
+
+func TestCodexAPIOtherOutcomesStayOnFirstAccount(t *testing.T) {
+	long := `{"error":{"type":"usage_limit_reached","message":"` + strings.Repeat("x", codexAPIAllowanceErrorLimit) + `"}}`
+	for _, test := range []struct {
+		name  string
+		body  string
+		bound bool
+		reply codexAPIReply
+	}{
+		{name: "ordinary rate limit", reply: codexAPIReply{status: http.StatusTooManyRequests, body: `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"not usage_limit_reached"}}`}},
+		{name: "429 too long to classify", reply: codexAPIReply{status: http.StatusTooManyRequests, body: long}},
+		{name: "unauthorized", reply: codexAPIReply{status: http.StatusUnauthorized, body: codexAPIUsageLimitBody}},
+		{name: "server error", reply: codexAPIReply{status: http.StatusServiceUnavailable, body: codexAPIUsageLimitBody}},
+		{name: "transport error", reply: codexAPIReply{err: errors.New("connection reset")}},
+		{name: "allowance error inside a stream", reply: codexAPIReply{status: http.StatusOK, header: http.Header{"Content-Type": {"text/event-stream"}}, body: "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"usage_limit_reached\"}}}\n\n"}},
+		{name: "request bound to the account", body: `{"model":"gpt-5.1","previous_response_id":"resp_1"}`, bound: true, reply: codexAPIReply{status: http.StatusTooManyRequests, body: codexAPIUsageLimitBody}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newCodexAPIFailoverFixture(1, 2)
+			f.replies[1] = test.reply
+			if test.bound {
+				f.resources = codexAPIBoundResourceCache{accountID: 1}
+			}
+			body := test.body
+			if body == "" {
+				body = `{"model":"gpt-5.1"}`
+			}
+
+			writer, rows := f.serve(t, newCodexAPIResponsesRequest(body))
+
+			if test.reply.err != nil {
+				require.Equal(t, http.StatusBadGateway, writer.Code)
+				require.Equal(t, []string{"acquire 1", "send 1", "release 1"}, f.events)
+			} else {
+				require.Equal(t, test.reply.status, writer.Code)
+				require.Equal(t, test.reply.body, writer.Body.String())
+				require.Equal(t, []string{"acquire 1", "send 1", "close 1", "release 1"}, f.events)
+			}
+			require.Len(t, rows, 1, "only the error the client received is recorded")
+		})
+	}
+}
+
+func TestCodexAPIFailoverStopsWhenClientLeaves(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		configure func(*codexAPIFailoverFixture, context.CancelFunc)
+		events    []string
+	}{
+		{"after the refusal", func(f *codexAPIFailoverFixture, cancel context.CancelFunc) {
+			f.onClose = func(int64) { cancel() }
+		}, []string{"acquire 1", "send 1", "close 1", "release 1"}},
+		{"during the second attempt", func(f *codexAPIFailoverFixture, cancel context.CancelFunc) {
+			f.onSend = func(accountID int64) {
+				if accountID == 2 {
+					cancel()
+				}
+			}
+		}, []string{"acquire 1", "send 1", "close 1", "release 1", "acquire 2", "send 2", "release 2"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f := newCodexAPIFailoverFixture(1, 2)
+			f.replies[1] = codexAPIReply{status: http.StatusTooManyRequests, body: codexAPIUsageLimitBody}
+			test.configure(f, cancel)
+
+			f.serve(t, newCodexAPIResponsesRequest(`{"model":"gpt-5.1"}`).WithContext(ctx))
+
+			require.Equal(t, test.events, f.events)
+			require.Empty(t, f.usage)
+		})
 	}
 }
