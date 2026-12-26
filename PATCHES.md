@@ -30,7 +30,7 @@ Row 22 was added on 2026-10-05 to retain WebSocket handshake error bodies.
 Row 23 was added on 2026-10-19 for connection-local large-request HTTP bridging.
 Row 24 was added on 2026-11-06 for Codex API subscription quota in account usage.
 Row 25 was added on 2026-11-17 as a temporary GPT-6.2 Sol/Astra import.
-Row 28 was added on 2026-12-26.
+Rows 28 and 29 were added on 2026-12-26.
 
 | Patch | Purpose | Affected scope | Files | Diff |
 | --- | --- | --- | ---: | ---: |
@@ -62,6 +62,7 @@ Row 28 was added on 2026-12-26.
 | 26: Codex API manual reset | Query reset credits and redeem one after administrator confirmation using the account's configured gateway | Account usage and quota services, admin account cells and tests | 9 | +258 / -28 |
 | 27: Inflight reservation error test | Assert that the reservation script propagates a Redis wrong-type error without relying on a released TCP port | Repository billing cache test | 1 | +4 / -2 |
 | 28: Codex API request body errors | Answer exhausted body buffering with 503 and Retry-After and an oversized decoded body with 413; log one line per rejected body | Dedicated handler and its test | 2 | +109 / -3 |
+| 29: Codex API allowance failover | Serve a request from the next usable account when one refuses it because no allowance is left; record the refusal for monitoring | Dedicated handler and its test | 2 | +482 / -24 |
 
 ## Behavior boundaries
 
@@ -96,7 +97,8 @@ Row 28 was added on 2026-12-26.
   The gateway owns native/public interpretation within each endpoint.
   Direct HTTP and native WS forwarding preserve their request contracts. Compact
   uses its JSON facade. Model catalogs, request bodies and upstream errors are
-  not locally mapped, repaired or synthesized. Patch 20 also supports images,
+  not locally mapped, repaired or synthesized; the one upstream error handled
+  locally is the allowance refusal described below. Patch 20 also supports images,
   file upload, subscription transcription, search, memory trace summarization,
   Guardian inference, Responses/Guardian WebSocket, subscription call creation
   and Realtime/Live call sidebands. Direct Realtime sessions, modern Live
@@ -106,6 +108,18 @@ Row 28 was added on 2026-12-26.
   through the existing cache, scoped to the caller's API key and group. A
   WebSocket keeps one account for its lifetime and rejects references owned by
   another account. Multipart wire bytes are preserved; inspection uses a copy.
+- An HTTP request to a Codex API group moves to the next usable account, in
+  priority order, when an account answers 429 with an error type or code of
+  `usage_limit_reached`, `usage_not_included`, `insufficient_quota` or
+  `credit_balance_exhausted`. Each account is tried at most once, with the same
+  request body, and only the account that serves the request records usage; the
+  recorded duration includes the refused attempts. If no further account can
+  take the request, the client gets the first refusal unchanged; a different
+  error from a later account is returned as is. Other 429s, other errors, 429
+  bodies over 64 KiB, requests bound to one account and WebSocket connections
+  use a single account. A WebSocket stays on one account because earlier turns
+  and response references belong to it. Before each further attempt an ops error
+  row is queued for the refused account, with status 200 and upstream status 429.
 - Dedicated Responses WS requests at the shared bridge threshold, 15 MiB by
   default, can switch to HTTP. Complete matching history is retained only on
   that live connection and stream; missing history fails explicitly. After
@@ -130,7 +144,7 @@ Row 28 was added on 2026-12-26.
 
 ## Applying selected capabilities
 
-Apply patches in numerical order. The complete series contains all 28 patches.
+Apply patches in numerical order. The complete series contains all 29 patches.
 For separate capabilities:
 
 - STT: 3, 4, 5, 6. Patch 3 supplies cached-token compatibility, not audio pricing.
@@ -174,9 +188,11 @@ For separate capabilities:
 - Patch 26 keeps reset-credit operations out of public inference routes. The
   gateway must permit the restricted usage, credit-list and consume endpoints.
   Refreshing the quota does not redeem a credit.
-  All 28 patches are applied; no automatic duplicate skipping is enabled.
+  All 29 patches are applied; no automatic duplicate skipping is enabled.
 - Patch 28 follows patch 27 and changes only how the dedicated handler reports
   and logs request bodies it rejects.
+- Patch 29 follows patch 28 and changes account selection in the same handler for
+  allowance refusals. No schema, billing or account-order changes.
 - GPT-6 Sol/Luna and Claude Opus 5.5 support now comes from upstream; the early
   downstream import is no longer needed.
 
