@@ -999,7 +999,7 @@ index 556ad0627436419c07db3d6d9457870325761eae..03738d9122c87ea988270aa4e30d0566
 +	if isRealtime {
 +		usageMeta.upstreamModel.Store(openAIWSTrimmedStringPtr(realtimeUpstreamModel))
 +	}
- 	usageMeta.captureRequestedReasoningEffort(originalFirstClientMessage, capturedSessionModel)
+ 	usageMeta.captureRequestedReasoningEffort(originalFirstClientMessage, capturedSessionModel, initialRequestModel)
 @@ -811,3 +866,3 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
  	SetOpsUpstreamModel(c, initialUpstreamModel)
 -	wsURL, err := s.buildOpenAIResponsesWSURL(account)

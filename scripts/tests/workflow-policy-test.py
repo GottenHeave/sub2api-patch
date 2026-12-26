@@ -17,6 +17,23 @@ RELEASE = (ROOT / ".github/workflows/auto-release.yml").read_text()
 
 
 class WorkflowPolicyTest(unittest.TestCase):
+    def test_realtime_usage_preserves_requested_reasoning_model_fallback(self) -> None:
+        relative = 'backend/internal/service/openai_ws_v2_passthrough_adapter.go'
+        patch = next((ROOT / 'patches/cur').glob('0007-*.patch')).read_text()
+        store = '\t\tusageMeta.upstreamModel.Store(openAIWSTrimmedStringPtr(realtimeUpstreamModel))\n'
+        hunk = next(h for h in re.findall(r'(?ms)^@@ .*?(?=^@@ |^diff --git |\Z)', patch)
+                    if '+' + store in h and 'initFromFirstFrame' in h)
+        init = '\tusageMeta.initFromFirstFrame(firstClientMessage, capturedSessionModel)\n'
+        capture = '\tusageMeta.captureRequestedReasoningEffort(originalFirstClientMessage, capturedSessionModel, initialRequestModel)\n'
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / relative
+            target.parent.mkdir(parents=True)
+            target.write_text(init + capture)
+            result = subprocess.run(['git', 'apply', '-'], input=f'--- a/{relative}\n+++ b/{relative}\n{hunk}',
+                                    cwd=directory, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(target.read_text(), init + '\tif isRealtime {\n' + store + '\t}\n' + capture)
+
     def test_quota_patch_extends_shared_refresh_path_and_account_events(self) -> None:
         patch = next((ROOT / 'patches/cur').glob('0026-*.patch')).read_text()
         quota = 'func (s *OpenAIQuotaService) queryUsage(ctx context.Context, accountID int64, refresh bool) (*OpenAIQuotaUsage, error) {'
