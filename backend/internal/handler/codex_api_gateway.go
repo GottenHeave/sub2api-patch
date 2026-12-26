@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/klauspost/compress/zstd"
 	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
@@ -50,6 +52,43 @@ func (h *OpenAIGatewayHandler) CodexAPIDispatch(c *gin.Context) {
 	h.forwardCodexAPI(c, key, accounts, target)
 }
 
+// rejectCodexAPIRequestBodyInspection answers a body that could not be decoded
+// for inspection. Exhausted buffering capacity is temporary, so it gets 503 with
+// Retry-After like the other gateway routes; a decoded body over the limit gets
+// 413; anything else stays 400.
+func (h *OpenAIGatewayHandler) rejectCodexAPIRequestBodyInspection(c *gin.Context, key *service.APIKey, target string, wireBytes, decodedBytes, limit int64, err error) {
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.Is(err, pkghttputil.ErrRequestBodyMemoryBudget):
+		logCodexAPIRequestBodyFailure(c, key, target, "memory_budget", wireBytes, decodedBytes, limit, err)
+		c.Header("Retry-After", "1")
+		h.errorResponse(c, http.StatusServiceUnavailable, "service_unavailable", "Request body buffering capacity is exhausted; retry later")
+	case errors.As(err, &tooLarge) || errors.Is(err, zstd.ErrDecoderSizeExceeded) || (err == nil && decodedBytes > limit):
+		logCodexAPIRequestBodyFailure(c, key, target, "decoded_too_large", wireBytes, decodedBytes, limit, err)
+		h.errorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", "Decoded request body exceeds the size limit")
+	default:
+		cause := "decode"
+		if c.Request.Context().Err() != nil {
+			cause = "canceled"
+		}
+		logCodexAPIRequestBodyFailure(c, key, target, cause, wireBytes, decodedBytes, limit, err)
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Unable to inspect request body")
+	}
+}
+
+func logCodexAPIRequestBodyFailure(c *gin.Context, key *service.APIKey, target, cause string, wireBytes, decodedBytes, limit int64, err error) {
+	requestLogger(c, "handler.codex_api").Warn("codex_api.request_body_rejected",
+		zap.String("cause", cause),
+		zap.Int64("api_key_id", key.ID),
+		zap.String("target", target),
+		zap.String("content_encoding", c.GetHeader("Content-Encoding")),
+		zap.Int64("content_length", c.Request.ContentLength),
+		zap.Int64("wire_bytes", wireBytes),
+		zap.Int64("decoded_bytes", decodedBytes),
+		zap.Int64("limit_bytes", limit),
+		zap.Error(err))
+}
+
 func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIKey, accounts []service.Account, target string) {
 	ctx := c.Request.Context()
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
@@ -78,6 +117,11 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 		bodyLimit := service.CodexAPIRequestBodyLimit(target)
 		raw, err := io.ReadAll(io.LimitReader(c.Request.Body, bodyLimit+1))
 		if err != nil || int64(len(raw)) > bodyLimit {
+			cause := "wire_too_large"
+			if err != nil {
+				cause = "read"
+			}
+			logCodexAPIRequestBodyFailure(c, key, target, cause, int64(len(raw)), 0, bodyLimit, err)
 			h.errorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", "Unable to read request body")
 			return
 		}
@@ -86,12 +130,13 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 		inspection.Body = io.NopCloser(bytes.NewReader(raw))
 		body, err = pkghttputil.ReadRequestBodyWithPrealloc(inspection)
 		if err != nil || int64(len(body)) > bodyLimit {
-			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Unable to inspect request body")
+			h.rejectCodexAPIRequestBodyInspection(c, key, target, int64(len(raw)), int64(len(body)), bodyLimit, err)
 			return
 		}
 		c.Request.Body = io.NopCloser(bytes.NewReader(raw))
 		inspected, err := service.InspectCodexAPIRequest(target, c.GetHeader("Content-Type"), body)
 		if err != nil {
+			logCodexAPIRequestBodyFailure(c, key, target, "invalid", int64(len(raw)), int64(len(body)), bodyLimit, err)
 			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Unable to inspect request body")
 			return
 		}
