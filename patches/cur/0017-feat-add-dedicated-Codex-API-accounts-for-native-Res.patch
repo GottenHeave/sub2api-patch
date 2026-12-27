@@ -2942,7 +2942,7 @@ index c6616c679f5b09c2bb0bf08861dedc8d7877fa10..0bc22afc9ab6e5458b3818378bf686aa
 +  codexAPIBaseUrl.value = ''
 +  codexAPIKey.value = ''
    addMethod.value = 'oauth'
-@@ -5621,2 +5639,18 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
+@@ -5621,2 +5639,21 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
  const handleSubmit = async () => {
 +  if (form.type === 'codex-api') {
 +    if (!form.name.trim()) {
@@ -2955,7 +2955,10 @@ index c6616c679f5b09c2bb0bf08861dedc8d7877fa10..0bc22afc9ab6e5458b3818378bf686aa
 +      platform: 'openai',
 +      type: 'codex-api',
 +      credentials: { base_url: codexAPIBaseUrl.value.trim(), api_key: codexAPIKey.value.trim() },
-+      load_factor: form.load_factor ?? undefined,
++      concurrency: resolvedConcurrency.value,
++      load_factor: resolvedLoadFactor.value ?? undefined,
++      priority: resolvedPriority.value,
++      rate_multiplier: resolvedRateMultiplier.value,
 +      auto_pause_on_expired: autoPauseOnExpired.value
 +    })
 +    return
@@ -3088,7 +3091,7 @@ diff --git a/frontend/src/components/account/__tests__/CreateAccountModal.spec.t
 index f9cf78675a4a7f9d47157bc47369539dec655a71..d51350cbd7c0d2c197078f28fa239899ede7f1e9 100644
 --- a/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
 +++ b/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
-@@ -216,2 +216,39 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
+@@ -216,2 +216,47 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
  
 +  it('creates Codex API accounts without local transformation settings or model probes', async () => {
 +    const wrapper = mountModal()
@@ -3097,6 +3100,12 @@ index f9cf78675a4a7f9d47157bc47369539dec655a71..d51350cbd7c0d2c197078f28fa239899
 +    await wrapper.get('form#create-account-form input[type="text"]').setValue('Upstream gateway')
 +    await wrapper.get('#codex-api-base-url').setValue('https://gateway.example')
 +    await wrapper.get('#codex-api-key').setValue('gateway-test-key')
++    const loadFactor = wrapper.findAll('input[type="number"]').find(
++      input => input.element.previousElementSibling?.textContent === 'admin.accounts.loadFactor'
++    )
++    expect(loadFactor).toBeDefined()
++    await loadFactor!.setValue('0')
++    await wrapper.get('[data-tour="account-form-priority"]').setValue('')
 +    expect(wrapper.findComponent(ModelWhitelistSelectorStub).exists()).toBe(false)
 +    expect(wrapper.find('[data-testid="create-openai-passthrough-toggle"]').exists()).toBe(false)
 +    expect(wrapper.find('[data-testid="upstream-billing-auto-probe"]').exists()).toBe(false)
@@ -3104,6 +3113,8 @@ index f9cf78675a4a7f9d47157bc47369539dec655a71..d51350cbd7c0d2c197078f28fa239899
 +    await flushPromises()
 +    const payload = createAccountMock.mock.calls[0][0]
 +    expect(payload.type).toBe('codex-api')
++    expect(payload.load_factor).toBeUndefined()
++    expect(payload.priority).toBe(1)
 +    expect(payload.credentials.base_url).toBe('https://gateway.example')
 +    expect(payload.credentials.api_key).toBe('gateway-test-key')
 +    expect(payload.credentials.model_mapping).toBeUndefined()
