@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -55,4 +56,36 @@ func TestCodexAPIGroupUsesMembershipPriority(t *testing.T) {
 	members, _, err := s.CodexAPIGroupAccounts(context.Background(), 7)
 	require.NoError(t, err)
 	require.Equal(t, second.ID, members[0].ID)
+}
+
+func TestSpreadCodexAPIAccounts(t *testing.T) {
+	account := func(id int64, priority int, schedulable bool) Account {
+		return Account{ID: id, Status: StatusActive, Schedulable: schedulable, Priority: priority}
+	}
+	accounts := []Account{account(1, 1, false), account(2, 1, true), account(3, 1, true), account(4, 2, true)}
+	first := map[int64]int{}
+	for i := 0; i < 200; i++ {
+		session := fmt.Sprintf("session-%d", i)
+		spread := SpreadCodexAPIAccounts(accounts, 7, session)
+		require.Len(t, spread, len(accounts))
+		require.Equal(t, spread, SpreadCodexAPIAccounts(accounts, 7, session))
+		require.Equal(t, int64(4), spread[3].ID)
+		first[spread[0].ID]++
+	}
+	require.Len(t, first, 2)
+	require.Greater(t, first[2], 60)
+	require.Greater(t, first[3], 60)
+	require.Equal(t, accounts, SpreadCodexAPIAccounts(accounts, 7, ""))
+	alone := []Account{account(2, 1, true), account(4, 2, true)}
+	require.Equal(t, alone, SpreadCodexAPIAccounts(alone, 7, "session-1"))
+}
+
+func TestCodexAPIGroupOrdersTiedMembersByID(t *testing.T) {
+	member := func(id int64) Account {
+		return Account{ID: id, Platform: PlatformOpenAI, Type: AccountTypeCodexAPI, Priority: 1, AccountGroups: []AccountGroup{{GroupID: 7, Priority: 1}}}
+	}
+	s := &OpenAIGatewayService{accountRepo: codexAPIGroupRepo{members: []Account{member(3), member(1), member(2)}}}
+	members, _, err := s.CodexAPIGroupAccounts(context.Background(), 7)
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 2, 3}, []int64{members[0].ID, members[1].ID, members[2].ID})
 }
