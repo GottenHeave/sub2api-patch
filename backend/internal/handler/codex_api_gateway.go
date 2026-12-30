@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -34,7 +35,8 @@ func codexAPITarget(r *http.Request) string {
 }
 
 // CodexAPIDispatch runs after authentication, before middleware that reads or
-// transforms model payloads. A dedicated group never enters ordinary routing.
+// transforms model payloads. A dedicated group enters ordinary routing only to
+// reach a backup account, when no Codex API account can take the request.
 func (h *OpenAIGatewayHandler) CodexAPIDispatch(c *gin.Context) {
 	key, ok := middleware2.GetAPIKeyFromContext(c)
 	if !ok || key.GroupID == nil || key.Group == nil || key.Group.Platform != service.PlatformOpenAI {
@@ -51,13 +53,39 @@ func (h *OpenAIGatewayHandler) CodexAPIDispatch(c *gin.Context) {
 		c.Next()
 		return
 	}
-	c.Abort()
+	accounts, backup := service.SplitCodexAPIBackups(accounts)
 	target := codexAPITarget(c.Request)
 	if target == "" {
+		c.Abort()
 		h.errorResponse(c, http.StatusNotFound, "not_found_error", "Endpoint not supported by Codex API accounts")
 		return
 	}
-	h.forwardCodexAPI(c, key, accounts, target)
+	if h.forwardCodexAPI(c, key, accounts, target, backup && codexAPIBackupRoute(c.Request.URL.Path)) {
+		// Ordinary scheduling skips Codex API accounts, so it picks a backup. Its
+		// eligibility check must not count the request a second time. A socket
+		// keeps its context for later turns, which are counted as usual.
+		if !service.CodexAPIWebSocketRequest(c.Request) {
+			c.Request = c.Request.WithContext(service.WithRPMCounted(c.Request.Context()))
+		}
+		c.Next()
+		return
+	}
+	c.Abort()
+}
+
+// codexAPIBackupRoute reports whether ordinary routing serves this path too.
+func codexAPIBackupRoute(path string) bool {
+	if strings.HasPrefix(path, "/codex/") {
+		return false
+	}
+	native := strings.HasPrefix(path, "/backend-api/codex/")
+	switch strings.TrimPrefix(strings.TrimPrefix(path, "/backend-api/codex"), "/v1") {
+	case "/responses", "/responses/compact", "/alpha/search":
+		return true
+	case "/images/generations", "/images/edits":
+		return !native
+	}
+	return false
 }
 
 // rejectCodexAPIRequestBodyInspection answers a body that could not be decoded
@@ -97,7 +125,9 @@ func logCodexAPIRequestBodyFailure(c *gin.Context, key *service.APIKey, target, 
 		zap.Error(err))
 }
 
-func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIKey, accounts []service.Account, target string) {
+// forwardCodexAPI answers the request with one of the accounts. It returns true,
+// having written nothing, when none can take it and backup allows handing it on.
+func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIKey, accounts []service.Account, target string, backup bool) (useBackup bool) {
 	ctx := c.Request.Context()
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
@@ -124,11 +154,19 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 		// The original wire representation is retained while the request waits and
 		// runs, so it counts towards the buffering budget. Decode only an
 		// inspection copy; an unencoded body needs none.
-		err = pkghttputil.ReserveRequestBodyMemory(ctx, int64(len(raw)))
+		// A backup reads and charges the body again, so with one in reserve these
+		// charges end with this function.
+		bodyCtx := ctx
+		if backup {
+			var releaseBody func()
+			bodyCtx, releaseBody = pkghttputil.WithRequestBodyMemoryScope(ctx)
+			defer releaseBody()
+		}
+		err = pkghttputil.ReserveRequestBodyMemory(bodyCtx, int64(len(raw)))
 		if err == nil {
 			body = raw
 			if encoding := strings.TrimSpace(c.GetHeader("Content-Encoding")); encoding != "" && !strings.EqualFold(encoding, "identity") {
-				inspection := c.Request.Clone(ctx)
+				inspection := c.Request.Clone(bodyCtx)
 				inspection.Body = io.NopCloser(bytes.NewReader(raw))
 				body, err = pkghttputil.ReadRequestBodyWithPrealloc(inspection)
 			}
@@ -202,8 +240,19 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 			return
 		}
 	}
+	// The buffered body is sent from the start to every account that is tried.
+	rewind := func() {
+		if c.Request.Method == http.MethodPost {
+			c.Request.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+	}
 	pinnedAccount, err := h.gatewayService.CodexAPIResourceAccount(ctx, key, body, service.CodexAPICallID(c.Request))
 	if err != nil {
+		// A backup's responses and files are not recorded here.
+		if backup && errors.Is(err, service.ErrCodexAPIResourceUnknown) {
+			rewind()
+			return true
+		}
 		h.errorResponse(c, http.StatusConflict, "invalid_request_error", "Codex API resource unavailable for this key")
 		return
 	}
@@ -228,9 +277,14 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 			candidates = append(candidates, candidate)
 		}
 	}
+	backup = backup && pinnedAccount == 0
 	var account, firstRefusedAccount *service.Account
 	var response, firstRefusal *http.Response
 	var firstRefusalBody []byte
+	unreachable := false
+	drop := func(gone *service.Account) {
+		candidates = slices.DeleteFunc(candidates, func(a *service.Account) bool { return a == gone })
+	}
 	for len(candidates) > 0 {
 		waitStart = time.Now()
 		candidate, release, err := h.acquireCodexAPIAccountSlot(c, key, candidates)
@@ -244,6 +298,12 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 			var busy *ConcurrencyError
 			var queueFull *WaitQueueFullError
 			if errors.As(err, &busy) || errors.As(err, &queueFull) {
+				// Waiting did not help. A WebSocket handshake does not wait, and
+				// its client falls back to HTTP, which does.
+				if backup && !webSocket {
+					rewind()
+					return true
+				}
 				message = "No available Codex API account"
 			}
 			// Codex retries a 503, unlike a 429.
@@ -257,20 +317,31 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 		defer release()
 		setOpsSelectedAccount(c, candidate.ID, candidate.Platform)
 		service.SetOpsUpstreamEndpoint(c, target)
+		var errorBody []byte
 		if webSocket {
-			h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start, func() {
+			var refusal *http.Response
+			refusal, errorBody, err = h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start, canFailOver, func() {
 				release()
 				userRelease()
 			})
-			return
+			if refusal == nil && err == nil {
+				return
+			}
+			response = refusal
+		} else {
+			rewind()
+			response, err = h.gatewayService.RoundTripCodexAPI(ctx, candidate, c.Request, target)
 		}
-		if firstRefusal != nil && c.Request.Method == http.MethodPost {
-			c.Request.Body = io.NopCloser(bytes.NewReader(raw))
-		}
-		response, err = h.gatewayService.RoundTripCodexAPI(ctx, candidate, c.Request, target)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
+			}
+			if canFailOver && codexAPIUnreachable(err) {
+				logger.L().Warn("codex_api.account_unreachable", zap.Int64("account_id", candidate.ID), zap.Error(err))
+				release()
+				drop(candidate)
+				unreachable = true
+				continue
 			}
 			service.AppendCodexAPIUpstreamError(c, candidate, 0, nil, err.Error())
 			h.errorResponse(c, http.StatusBadGateway, "api_error", "Codex API request failed")
@@ -283,11 +354,10 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 			}
 		})
 		defer closeResponse()
-		var errorBody []byte
-		if response.StatusCode >= http.StatusBadRequest {
+		if !webSocket && response.StatusCode >= http.StatusBadRequest {
 			errorBody = readCodexAPIErrorBody(ctx, response)
 		}
-		if canFailOver && codexAPIAllowanceRefused(response.StatusCode, errorBody) {
+		if canFailOver && codexAPIRefused(response.StatusCode, errorBody) {
 			closeResponse()
 			release()
 			if firstRefusal == nil {
@@ -296,9 +366,9 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 			if ctx.Err() != nil {
 				break
 			}
-			candidates = slices.DeleteFunc(candidates, func(a *service.Account) bool { return a == candidate })
-			if len(candidates) > 0 {
-				h.enqueueCodexAPIFailoverOpsEntry(c, key, candidate.ID, target, requestModel, errorBody)
+			drop(candidate)
+			if len(candidates) > 0 || backup {
+				h.enqueueCodexAPIFailoverOpsEntry(c, key, candidate.ID, target, requestModel, response.StatusCode, errorBody)
 			}
 			continue
 		}
@@ -309,11 +379,19 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 		break
 	}
 	if account == nil {
+		if backup && ctx.Err() == nil {
+			rewind()
+			return true
+		}
 		if firstRefusal != nil {
 			setOpsSelectedAccount(c, firstRefusedAccount.ID, firstRefusedAccount.Platform)
 			service.SetOpsUpstreamEndpoint(c, target)
 			service.AppendCodexAPIUpstreamError(c, firstRefusedAccount, firstRefusal.StatusCode, firstRefusalBody, "")
 			_ = relayCodexAPIResponse(c, firstRefusal)
+			return
+		}
+		if unreachable {
+			h.errorResponse(c, http.StatusBadGateway, "api_error", "Codex API request failed")
 			return
 		}
 		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "No available Codex API account")
@@ -367,6 +445,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 	}
 	result.Model = requestModel
 	h.recordCodexAPIUsage(c, key, account, target, body, response.Header, start, relayErr != nil, result)
+	return
 }
 
 // acquireCodexAPIAccountSlot takes a slot on the first candidate that has one.
@@ -444,31 +523,46 @@ func readCodexAPIErrorBody(ctx context.Context, response *http.Response) []byte 
 	return body
 }
 
-// codexAPIAllowanceRefused reports whether the upstream refused the request
-// because its account has no allowance left.
-func codexAPIAllowanceRefused(status int, body []byte) bool {
-	if status != http.StatusTooManyRequests {
-		return false
+// codexAPIUnreachable reports that no connection was made, so the request was not
+// sent and another account can take it.
+func codexAPIUnreachable(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
+// codexAPIRefused reports whether the upstream refused the request because its
+// account cannot serve: no allowance left, or a login it no longer accepts.
+func codexAPIRefused(status int, body []byte) bool {
+	var fields []string
+	var codes []string
+	switch status {
+	case http.StatusUnauthorized:
+		return true
+	case http.StatusPaymentRequired:
+		fields, codes = []string{"detail.code", "error.code"}, []string{"deactivated_workspace"}
+	case http.StatusTooManyRequests:
+		fields, codes = []string{"error.type", "error.code"}, []string{"usage_limit_reached", "usage_not_included", "insufficient_quota", "credit_balance_exhausted", "subscription_sharing_usage_limit_exceeded"}
 	}
-	for _, field := range []string{"error.type", "error.code"} {
-		switch gjson.GetBytes(body, field).String() {
-		case "usage_limit_reached", "usage_not_included", "insufficient_quota", "credit_balance_exhausted", "subscription_sharing_usage_limit_exceeded":
+	for _, field := range fields {
+		if slices.Contains(codes, gjson.GetBytes(body, field).String()) {
 			return true
 		}
 	}
 	return false
 }
 
-// enqueueCodexAPIFailoverOpsEntry records an allowance error that the client
-// does not see because another account takes over. It is queued before the next
-// attempt, since that attempt's stream can run for minutes.
-func (h *OpenAIGatewayHandler) enqueueCodexAPIFailoverOpsEntry(c *gin.Context, key *service.APIKey, accountID int64, target, model string, errorBody []byte) {
-	upstreamStatus := http.StatusTooManyRequests
+// enqueueCodexAPIFailoverOpsEntry records a refusal that the client does not see
+// because another account takes over. It is queued before the next attempt, since
+// that attempt's stream can run for minutes.
+func (h *OpenAIGatewayHandler) enqueueCodexAPIFailoverOpsEntry(c *gin.Context, key *service.APIKey, accountID int64, target, model string, upstreamStatus int, errorBody []byte) {
 	entry := newCodexAPIOpsEntry(c, key, accountID, target, model)
 	entry.ErrorType = "upstream_error"
 	entry.Severity = classifyOpsSeverity(entry.ErrorType, upstreamStatus)
 	entry.StatusCode = http.StatusOK
 	entry.ErrorMessage = "Account has no allowance left; request continues on another account"
+	if upstreamStatus != http.StatusTooManyRequests {
+		entry.ErrorMessage = "Account login rejected; request continues on another account"
+	}
 	entry.ErrorBody = string(errorBody)
 	entry.UpstreamStatusCode = &upstreamStatus
 	if message := gjson.GetBytes(errorBody, "error.message").String(); message != "" {
