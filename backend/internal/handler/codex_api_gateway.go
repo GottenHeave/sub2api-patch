@@ -278,9 +278,9 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 		}
 	}
 	backup = backup && pinnedAccount == 0
-	var account, firstRefusedAccount *service.Account
-	var response, firstRefusal *http.Response
-	var firstRefusalBody []byte
+	var account, refusedAccount *service.Account
+	var response, refusal *http.Response
+	var refusalBody []byte
 	unreachable := false
 	drop := func(gone *service.Account) {
 		candidates = slices.DeleteFunc(candidates, func(a *service.Account) bool { return a == gone })
@@ -319,15 +319,15 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 		service.SetOpsUpstreamEndpoint(c, target)
 		var errorBody []byte
 		if webSocket {
-			var refusal *http.Response
-			refusal, errorBody, err = h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start, canFailOver, func() {
+			var handshake *http.Response
+			handshake, errorBody, err = h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start, canFailOver, func() {
 				release()
 				userRelease()
 			})
-			if refusal == nil && err == nil {
+			if handshake == nil && err == nil {
 				return
 			}
-			response = refusal
+			response = handshake
 		} else {
 			rewind()
 			response, err = h.gatewayService.RoundTripCodexAPI(ctx, candidate, c.Request, target)
@@ -360,8 +360,8 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 		if canFailOver && codexAPIRefused(response.StatusCode, errorBody) {
 			closeResponse()
 			release()
-			if firstRefusal == nil {
-				firstRefusal, firstRefusedAccount, firstRefusalBody = response, candidate, errorBody
+			if refusal == nil || codexAPIReturnsSooner(errorBody, refusalBody) {
+				refusal, refusedAccount, refusalBody = response, candidate, errorBody
 			}
 			if ctx.Err() != nil {
 				break
@@ -383,11 +383,11 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 			rewind()
 			return true
 		}
-		if firstRefusal != nil {
-			setOpsSelectedAccount(c, firstRefusedAccount.ID, firstRefusedAccount.Platform)
+		if refusal != nil {
+			setOpsSelectedAccount(c, refusedAccount.ID, refusedAccount.Platform)
 			service.SetOpsUpstreamEndpoint(c, target)
-			service.AppendCodexAPIUpstreamError(c, firstRefusedAccount, firstRefusal.StatusCode, firstRefusalBody, "")
-			_ = relayCodexAPIResponse(c, firstRefusal)
+			service.AppendCodexAPIUpstreamError(c, refusedAccount, refusal.StatusCode, refusalBody, "")
+			_ = relayCodexAPIResponse(c, refusal)
 			return
 		}
 		if unreachable {
@@ -549,6 +549,15 @@ func codexAPIRefused(status int, body []byte) bool {
 		}
 	}
 	return false
+}
+
+// codexAPIReturnsSooner reports whether a refusal says its allowance comes back,
+// and earlier than the other one says, if that one says it at all. When every
+// account refuses, the client gets that one and can tell when to try again.
+func codexAPIReturnsSooner(body, other []byte) bool {
+	seconds := gjson.GetBytes(body, "error.resets_in_seconds").Int()
+	kept := gjson.GetBytes(other, "error.resets_in_seconds").Int()
+	return seconds > 0 && (kept <= 0 || seconds < kept)
 }
 
 // enqueueCodexAPIFailoverOpsEntry records a refusal that the client does not see
