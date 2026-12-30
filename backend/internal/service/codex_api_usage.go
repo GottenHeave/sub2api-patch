@@ -13,6 +13,7 @@ import (
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 const codexAPIObservationLimit = 8 << 20
@@ -30,6 +31,9 @@ type CodexAPIUsageObserver struct {
 	finished   bool
 	resourceID string
 	onResource func(string)
+
+	errorEvent  []byte
+	failedEvent []byte
 
 	startedAt    time.Time
 	ttftMode     string
@@ -123,6 +127,18 @@ func (o *CodexAPIUsageObserver) observe(body []byte, event string) {
 		if !openAIStreamEventTypeIsTerminal(eventType) {
 			return
 		}
+		if eventType == "error" || eventType == "response.failed" {
+			failure := bytes.Clone(body)
+			// The name may only be on the event line; keep it with the data.
+			if gjson.GetBytes(failure, "type").String() == "" {
+				failure, _ = sjson.SetBytes(failure, "type", eventType)
+			}
+			if eventType == "error" {
+				o.errorEvent = failure
+			} else {
+				o.failedEvent = failure
+			}
+		}
 	}
 	root := gjson.ParseBytes(body)
 	if response := root.Get("response"); response.IsObject() {
@@ -168,6 +184,18 @@ func (o *CodexAPIUsageObserver) ResultForEndpoint(target string, completed bool)
 		result.WebSearchCalls = 1
 	}
 	return result, observed
+}
+
+// Failures returns the error and response.failed events seen in a stream.
+func (o *CodexAPIUsageObserver) Failures() [][]byte {
+	_, _ = o.Result()
+	var events [][]byte
+	for _, event := range [][]byte{o.errorEvent, o.failedEvent} {
+		if event != nil {
+			events = append(events, event)
+		}
+	}
+	return events
 }
 
 func (o *CodexAPIUsageObserver) ResourceID() string {
@@ -228,6 +256,7 @@ func (o *CodexAPIUsageObserver) Result() (*OpenAIForwardResult, bool) {
 		}
 		o.result, _ = decoded.Result()
 		o.resourceID = decoded.ResourceID()
+		o.errorEvent, o.failedEvent = decoded.errorEvent, decoded.failedEvent
 	} else if o.stream {
 		if len(o.buffer) > 0 {
 			o.line(bytes.TrimSuffix(o.buffer, []byte{'\r'}))
