@@ -68,6 +68,10 @@ type codexAPIBridgeFrame struct {
 	turn       *codexAPIBridgeTurn
 	local      bool
 	keepActive bool
+	// Set on the event that reports an HTTP refusal, which keeps only the
+	// upstream's message.
+	refusedStatus int
+	refusedBody   []byte
 }
 
 // codexAPIWSHTTPBridge owns replay only for this live client connection. The
@@ -88,6 +92,15 @@ type codexAPIWSHTTPBridge struct {
 	switched        time.Time
 	nativeAmbiguous bool
 	replayLimited   bool
+	// Belong to the frame ReadFrame returned last; only its caller reads them.
+	refusedStatus int
+	refusedBody   []byte
+}
+
+// HTTPRefusal returns the upstream response behind the frame just read, if that
+// frame reports a refused HTTP turn.
+func (b *codexAPIWSHTTPBridge) HTTPRefusal() (int, []byte) {
+	return b.refusedStatus, b.refusedBody
 }
 
 func (s *OpenAIGatewayService) CodexAPIWebSocketTransport(ctx context.Context, native openaiwsv2.FrameConn, account *Account, incoming *http.Request, target string) openaiwsv2.FrameConn {
@@ -155,6 +168,7 @@ func (b *codexAPIWSHTTPBridge) ReadFrame(ctx context.Context) (coderws.MessageTy
 			if frame.err == nil && !frame.local {
 				b.observe(frame.payload, frame.turn, frame.keepActive)
 			}
+			b.refusedStatus, b.refusedBody = frame.refusedStatus, frame.refusedBody
 			return frame.kind, frame.payload, frame.err
 		case <-ctx.Done():
 			return 0, nil, ctx.Err()
@@ -609,7 +623,7 @@ func (b *codexAPIWSHTTPBridge) streamHTTP(ctx context.Context, turn *codexAPIBri
 		_ = response.Body.Close()
 		if response.StatusCode != http.StatusTooManyRequests || gjson.GetBytes(errorBody, "error.code").String() != "gateway_busy" || attempt >= 3 || time.Since(b.switched) > time.Second {
 			payload := buildOpenAIWSHTTPBridgeErrorEvent(response.StatusCode, extractOpenAISSEErrorMessage(errorBody))
-			b.emit(codexAPIBridgeFrame{kind: coderws.MessageText, payload: codexAPIEventLane(payload, turn.lane), turn: turn})
+			b.emit(codexAPIBridgeFrame{kind: coderws.MessageText, payload: codexAPIEventLane(payload, turn.lane), turn: turn, refusedStatus: response.StatusCode, refusedBody: errorBody})
 			return nil
 		}
 		select {
