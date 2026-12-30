@@ -15,7 +15,9 @@ import (
 func (s *AccountUsageService) getCodexAPIUsage(ctx context.Context, account *Account) (*UsageInfo, error) {
 	payload, err := s.openaiGatewayService.codexAPIUsage(ctx, account)
 	if err != nil {
-		return nil, err
+		if payload = codexAPIQuotaEstimate(account); payload == nil {
+			return nil, err
+		}
 	}
 	now := time.Unix(payload.FetchedAt, 0)
 	payload.Credits = nil
@@ -23,6 +25,24 @@ func (s *AccountUsageService) getCodexAPIUsage(ctx context.Context, account *Acc
 		UpdatedAt:     &now,
 		CodexAPIQuota: payload,
 	}, nil
+}
+
+// codexAPIQuotaEstimate is the quota an outside job stored for an account whose
+// gateway cannot read it (no Codex login), in the shape of the gateway's answer.
+func codexAPIQuotaEstimate(account *Account) *OpenAIQuotaUsage {
+	data, err := json.Marshal(account.Extra["codex_api_quota_estimate"])
+	if err != nil {
+		return nil
+	}
+	var estimate OpenAIQuotaUsage
+	if err := json.Unmarshal(data, &estimate); err != nil || estimate.FetchedAt == 0 {
+		return nil
+	}
+	return &OpenAIQuotaUsage{
+		RateLimit:            estimate.RateLimit,
+		AdditionalRateLimits: estimate.AdditionalRateLimits,
+		FetchedAt:            estimate.FetchedAt,
+	}
 }
 
 const codexResetCreditsPath = "/backend-api/wham/rate-limit-reset-credits"
