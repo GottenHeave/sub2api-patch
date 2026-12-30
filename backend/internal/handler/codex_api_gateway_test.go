@@ -1045,3 +1045,19 @@ func TestCodexAPIBackupIsNotChargedTwiceForTheBody(t *testing.T) {
 	require.Equal(t, http.StatusAccepted, writer.Code)
 	require.NoError(t, backupErr, "the whole budget is free for ordinary routing")
 }
+
+func TestCodexAPIRefusedByEveryAccountRelaysTheEarliestReset(t *testing.T) {
+	refused := func(body string) codexAPIReply {
+		return codexAPIReply{status: http.StatusTooManyRequests, body: body}
+	}
+	const unsupported = `{"error":{"type":"insufficient_quota","message":"not on this account"}}`
+	const later = `{"error":{"type":"usage_limit_reached","resets_in_seconds":7200}}`
+	const sooner = `{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}`
+	f := newCodexAPIFailoverFixture(1, 2, 3, 4)
+	f.replies[1], f.replies[2], f.replies[3], f.replies[4] = refused(unsupported), refused(later), refused(sooner), refused(unsupported)
+
+	writer, _ := f.serve(t, newCodexAPIResponsesRequest(`{"model":"gpt-5.1"}`))
+
+	require.Equal(t, http.StatusTooManyRequests, writer.Code)
+	require.Equal(t, sooner, writer.Body.String())
+}
