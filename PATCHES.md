@@ -31,6 +31,7 @@ Row 23 was added on 2026-10-19 for connection-local large-request HTTP bridging.
 Row 24 was added on 2026-11-06 for Codex API subscription quota in account usage.
 Row 25 was added on 2026-11-17 as a temporary GPT-6.2 Sol/Astra import.
 Rows 28 and 29 were added on 2026-12-26.
+Row 30 was added on 2026-12-30.
 
 | Patch | Purpose | Affected scope | Files | Diff |
 | --- | --- | --- | ---: | ---: |
@@ -63,6 +64,7 @@ Rows 28 and 29 were added on 2026-12-26.
 | 27: Inflight reservation error test | Assert that the reservation script propagates a Redis wrong-type error without relying on a released TCP port | Repository billing cache test | 1 | +4 / -2 |
 | 28: Codex API request body errors | Answer exhausted body buffering with 503 and Retry-After and an oversized decoded body with 413; log one line per rejected body | Dedicated handler and its test | 2 | +109 / -3 |
 | 29: Codex API allowance failover | Serve a request from the next usable account when one refuses it because no allowance is left; record the refusal for monitoring | Dedicated handler and its test | 2 | +482 / -24 |
+| 30: Codex API session sharing | Divide Responses sessions among accounts tied for first place, by session id; move a Sign in with ChatGPT usage-limit refusal to the next account | Dedicated handler, group ordering and their tests | 4 | +106 / -10 |
 
 ## Behavior boundaries
 

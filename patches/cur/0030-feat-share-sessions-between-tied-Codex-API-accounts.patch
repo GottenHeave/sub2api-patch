@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sub2api-patch automation <actions@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:10:35 +0000
+Subject: [PATCH 30/30] feat: share sessions between tied Codex API accounts
+
+Accounts with equal group and account priority now divide Responses sessions among them, and a session keeps its account. Other endpoints and image generation stay with the account listed first. A Sign in with ChatGPT usage-limit error moves on to the next account like the other allowance errors.
+---
+ backend/internal/handler/codex_api_gateway.go | 15 +++++-
+ .../handler/codex_api_gateway_test.go         | 28 +++++++++++
+ backend/internal/service/codex_api_group.go   | 50 +++++++++++++++----
+ .../internal/service/codex_api_group_test.go  | 23 +++++++++
+ 4 files changed, 106 insertions(+), 10 deletions(-)
+
+diff --git a/backend/internal/handler/codex_api_gateway.go b/backend/internal/handler/codex_api_gateway.go
+index 1ca5c6ebd4a9ef08960cd2535e5f7c38b78c0417..331bea321c47be0499729b428a04c1063d794497 100644
+--- a/backend/internal/handler/codex_api_gateway.go
++++ b/backend/internal/handler/codex_api_gateway.go
+@@ -120,2 +120,3 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 	var raw, body []byte
++	var imageRequest bool
+ 	requestModel := c.Query("model")
+@@ -162,2 +163,3 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 		if service.IsExplicitImageGenerationIntent(imageEndpoint, model, body) {
++			imageRequest = true
+ 			if !service.GroupAllowsImageGeneration(key.Group) {
+@@ -180,2 +182,13 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 	}
++	// Accounts tied for first place share the sessions. Other endpoints and image
++	// generation stay with the account listed first.
++	if strings.HasSuffix(target, "/responses") || strings.HasSuffix(target, "/responses/compact") {
++		session := service.ExtractClientSessionID(c)
++		if session == "" {
++			session = gjson.GetBytes(body, "prompt_cache_key").String()
++		}
++		if !imageRequest {
++			accounts = service.SpreadCodexAPIAccounts(accounts, *key.GroupID, session)
++		}
++	}
+ 	// Another account can take over only if the request is not bound to one and
+@@ -326,3 +339,3 @@ func readCodexAPIAllowanceError(ctx context.Context, response *http.Response) ([
+ 		switch gjson.GetBytes(body, field).String() {
+-		case "usage_limit_reached", "usage_not_included", "insufficient_quota", "credit_balance_exhausted":
++		case "usage_limit_reached", "usage_not_included", "insufficient_quota", "credit_balance_exhausted", "subscription_sharing_usage_limit_exceeded":
+ 			return body, true
+diff --git a/backend/internal/handler/codex_api_gateway_test.go b/backend/internal/handler/codex_api_gateway_test.go
+index f0e6feb0a6697c7fe97a18fbd7d40dd7d5d83383..92d7734ef7e228348d79547536eb14c70a3dbf3f 100644
+--- a/backend/internal/handler/codex_api_gateway_test.go
++++ b/backend/internal/handler/codex_api_gateway_test.go
+@@ -641,2 +641,3 @@ func TestCodexAPIAllowanceErrorFailsOverToNextUsableAccount(t *testing.T) {
+ 		{"compressed error", "gzip", codexAPIUsageLimitBody},
++		{"sign-in allowance", "", `{"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"Limit reached"}}`},
+ 	} {
+@@ -804 +805,28 @@ func TestCodexAPIFailoverStopsWhenClientLeaves(t *testing.T) {
+ }
++
++func TestCodexAPITiedAccountsShareSessions(t *testing.T) {
++	const completed = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n\n"
++	for _, test := range []struct {
++		name    string
++		path    string
++		session string
++		account int64
++	}{
++		{"conversation", "/v1/responses", "session-2", 2},
++		{"another conversation", "/v1/responses", "session-1", 1},
++		{"other endpoint", "/v1/alpha/search", "session-2", 1},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			f := newCodexAPIFailoverFixture(1, 2)
++			f.accounts[0].Priority, f.accounts[1].Priority = 1, 1
++			f.replies[test.account] = codexAPIReply{status: http.StatusOK, header: http.Header{"Content-Type": {"text/event-stream"}}, body: completed}
++
++			request := newCodexAPIResponsesRequest(`{"model":"gpt-5.1","prompt_cache_key":"` + test.session + `"}`)
++			request.URL.Path = test.path
++			f.serve(t, request)
++
++			require.NotEmpty(t, f.events)
++			require.Equal(t, fmt.Sprintf("acquire %d", test.account), f.events[0])
++		})
++	}
++}
+diff --git a/backend/internal/service/codex_api_group.go b/backend/internal/service/codex_api_group.go
+index 2e65fb5e96401d923fa32ecbb339d72343852681..db124ec8d05624c4950876a4cc0c49b80949a9ff 100644
+--- a/backend/internal/service/codex_api_group.go
++++ b/backend/internal/service/codex_api_group.go
+@@ -4,2 +4,4 @@ import (
+ 	"context"
++	"crypto/sha256"
++	"encoding/binary"
+ 	"fmt"
+@@ -27,12 +29,4 @@ func (s *OpenAIGatewayService) CodexAPIGroupAccounts(ctx context.Context, groupI
+ 	}
+-	priority := func(account Account) int {
+-		for _, membership := range account.AccountGroups {
+-			if membership.GroupID == groupID {
+-				return membership.Priority
+-			}
+-		}
+-		return 0
+-	}
+ 	sort.SliceStable(members, func(i, j int) bool {
+-		a, b := priority(members[i]), priority(members[j])
++		a, b := codexAPIMembershipPriority(members[i], groupID), codexAPIMembershipPriority(members[j], groupID)
+ 		if a != b {
+@@ -44 +38,39 @@ func (s *OpenAIGatewayService) CodexAPIGroupAccounts(ctx context.Context, groupI
+ }
++
++func codexAPIMembershipPriority(account Account, groupID int64) int {
++	for _, membership := range account.AccountGroups {
++		if membership.GroupID == groupID {
++			return membership.Priority
++		}
++	}
++	return 0
++}
++
++// SpreadCodexAPIAccounts takes the accounts in serving order. When several that
++// can serve are tied for first place, it moves the one the session hashes to to
++// the front, so sessions divide among them and each keeps its account.
++func SpreadCodexAPIAccounts(accounts []Account, groupID int64, session string) []Account {
++	if session == "" {
++		return accounts
++	}
++	var tied []int
++	for i := range accounts {
++		if !accounts[i].IsSchedulable() || accounts[i].IsQuotaExceeded() {
++			continue
++		}
++		if len(tied) > 0 {
++			first := accounts[tied[0]]
++			if codexAPIMembershipPriority(accounts[i], groupID) != codexAPIMembershipPriority(first, groupID) || accounts[i].Priority != first.Priority {
++				break
++			}
++		}
++		tied = append(tied, i)
++	}
++	if len(tied) < 2 {
++		return accounts
++	}
++	sum := sha256.Sum256([]byte(session))
++	pick := tied[binary.BigEndian.Uint64(sum[:8])%uint64(len(tied))]
++	spread := append([]Account{accounts[pick]}, accounts[:pick]...)
++	return append(spread, accounts[pick+1:]...)
++}
+diff --git a/backend/internal/service/codex_api_group_test.go b/backend/internal/service/codex_api_group_test.go
+index 2a522038e0cb364cb9d7e3c6b5bad2b63096b849..892a9305add721131b734eca587314e70c323508 100644
+--- a/backend/internal/service/codex_api_group_test.go
++++ b/backend/internal/service/codex_api_group_test.go
+@@ -4,2 +4,3 @@ import (
+ 	"context"
++	"fmt"
+ 	"testing"
+@@ -58 +59,23 @@ func TestCodexAPIGroupUsesMembershipPriority(t *testing.T) {
+ }
++
++func TestSpreadCodexAPIAccounts(t *testing.T) {
++	account := func(id int64, priority int, schedulable bool) Account {
++		return Account{ID: id, Status: StatusActive, Schedulable: schedulable, Priority: priority}
++	}
++	accounts := []Account{account(1, 1, false), account(2, 1, true), account(3, 1, true), account(4, 2, true)}
++	first := map[int64]int{}
++	for i := 0; i < 200; i++ {
++		session := fmt.Sprintf("session-%d", i)
++		spread := SpreadCodexAPIAccounts(accounts, 7, session)
++		require.Len(t, spread, len(accounts))
++		require.Equal(t, spread, SpreadCodexAPIAccounts(accounts, 7, session))
++		require.Equal(t, int64(4), spread[3].ID)
++		first[spread[0].ID]++
++	}
++	require.Len(t, first, 2)
++	require.Greater(t, first[2], 60)
++	require.Greater(t, first[3], 60)
++	require.Equal(t, accounts, SpreadCodexAPIAccounts(accounts, 7, ""))
++	alone := []Account{account(2, 1, true), account(4, 2, true)}
++	require.Equal(t, alone, SpreadCodexAPIAccounts(alone, 7, "session-1"))
++}
