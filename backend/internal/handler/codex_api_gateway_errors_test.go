@@ -132,7 +132,7 @@ func TestCodexAPIStreamFailuresAreRecordedOnce(t *testing.T) {
 
 func TestCodexAPIOwnRefusalsStayUnattributed(t *testing.T) {
 	f := newCodexAPIFailoverFixture(1)
-	f.full[1] = true
+	f.accounts[0].Schedulable = false
 
 	writer, rows := f.serve(t, newCodexAPIResponsesRequest(`{"model":"gpt-5.1","input":"hello"}`))
 
