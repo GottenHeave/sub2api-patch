@@ -639,6 +639,7 @@ func TestCodexAPIAllowanceErrorFailsOverToNextUsableAccount(t *testing.T) {
 		{"error type", "", codexAPIUsageLimitBody},
 		{"error code", "", `{"error":{"type":"invalid_request_error","code":"insufficient_quota","message":"No quota"}}`},
 		{"compressed error", "gzip", codexAPIUsageLimitBody},
+		{"sign-in allowance", "", `{"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"Limit reached"}}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newCodexAPIFailoverFixture(1, 2, 3, 4, 5)
@@ -799,6 +800,33 @@ func TestCodexAPIFailoverStopsWhenClientLeaves(t *testing.T) {
 
 			require.Equal(t, test.events, f.events)
 			require.Empty(t, f.usage)
+		})
+	}
+}
+
+func TestCodexAPITiedAccountsShareSessions(t *testing.T) {
+	const completed = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n\n"
+	for _, test := range []struct {
+		name    string
+		path    string
+		session string
+		account int64
+	}{
+		{"conversation", "/v1/responses", "session-2", 2},
+		{"another conversation", "/v1/responses", "session-1", 1},
+		{"other endpoint", "/v1/alpha/search", "session-2", 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newCodexAPIFailoverFixture(1, 2)
+			f.accounts[0].Priority, f.accounts[1].Priority = 1, 1
+			f.replies[test.account] = codexAPIReply{status: http.StatusOK, header: http.Header{"Content-Type": {"text/event-stream"}}, body: completed}
+
+			request := newCodexAPIResponsesRequest(`{"model":"gpt-5.1","prompt_cache_key":"` + test.session + `"}`)
+			request.URL.Path = test.path
+			f.serve(t, request)
+
+			require.NotEmpty(t, f.events)
+			require.Equal(t, fmt.Sprintf("acquire %d", test.account), f.events[0])
 		})
 	}
 }
