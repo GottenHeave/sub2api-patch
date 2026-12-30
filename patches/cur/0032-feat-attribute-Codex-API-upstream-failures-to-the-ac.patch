@@ -1,0 +1,822 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sub2api-patch automation <actions@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 07:32:43 +0000
+Subject: [PATCH 32/32] feat: attribute Codex API upstream failures to the
+ account in ops records
+
+---
+ backend/internal/handler/codex_api_gateway.go | 194 +++++++++----
+ .../handler/codex_api_gateway_errors_test.go  | 261 ++++++++++++++++++
+ .../handler/codex_api_gateway_test.go         |   6 +-
+ .../internal/handler/codex_api_websocket.go   |  42 +++
+ backend/internal/service/codex_api_errors.go  |  22 ++
+ backend/internal/service/codex_api_usage.go   |  29 ++
+ .../service/codex_api_websocket_bridge.go     |  16 +-
+ 7 files changed, 510 insertions(+), 60 deletions(-)
+ create mode 100644 backend/internal/handler/codex_api_gateway_errors_test.go
+ create mode 100644 backend/internal/service/codex_api_errors.go
+
+diff --git a/backend/internal/handler/codex_api_gateway.go b/backend/internal/handler/codex_api_gateway.go
+index 8863d1d55..b05d6910b 100644
+--- a/backend/internal/handler/codex_api_gateway.go
++++ b/backend/internal/handler/codex_api_gateway.go
+@@ -3,6 +3,7 @@ package handler
+ import (
+ 	"bytes"
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"io"
+ 	"net/http"
+@@ -22,9 +23,9 @@ import (
+ 	"go.uber.org/zap"
+ )
+ 
+-// codexAPIAllowanceErrorLimit bounds how much of a 429 body is buffered to
+-// classify it. A longer body is relayed without being classified.
+-const codexAPIAllowanceErrorLimit = 64 << 10
++// codexAPIErrorBodyLimit bounds how much of an error body is buffered to inspect
++// it. A longer body is relayed without being inspected.
++const codexAPIErrorBodyLimit = 64 << 10
+ 
+ // The caller's path selects the gateway contract, regardless of client identity.
+ func codexAPITarget(r *http.Request) string {
+@@ -195,9 +196,9 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 	// Another account can take over only if the request is not bound to one and
+ 	// its body, if any, was buffered and can be sent again.
+ 	canFailOver := pinnedAccount == 0 && (c.Request.Method == http.MethodPost || c.Request.ContentLength == 0)
+-	var account, failedAccount *service.Account
++	var account, failedAccount, firstRefusedAccount *service.Account
+ 	var response, firstRefusal *http.Response
+-	var refusalBody []byte
++	var refusalBody, firstRefusalBody []byte
+ 	for i := range accounts {
+ 		candidate := &accounts[i]
+ 		if pinnedAccount != 0 && candidate.ID != pinnedAccount {
+@@ -221,6 +222,8 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 		// request ends.
+ 		release = sync.OnceFunc(release)
+ 		defer release()
++		setOpsSelectedAccount(c, candidate.ID, candidate.Platform)
++		service.SetOpsUpstreamEndpoint(c, target)
+ 		if service.CodexAPIWebSocketRequest(c.Request) {
+ 			h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start, func() {
+ 				release()
+@@ -239,6 +242,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 			if ctx.Err() != nil {
+ 				return
+ 			}
++			service.AppendCodexAPIUpstreamError(c, candidate, 0, nil, err.Error())
+ 			h.errorResponse(c, http.StatusBadGateway, "api_error", "Codex API request failed")
+ 			return
+ 		}
+@@ -249,25 +253,33 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 			}
+ 		})
+ 		defer closeResponse()
+-		if canFailOver {
+-			if errorBody, refused := readCodexAPIAllowanceError(ctx, response); refused {
+-				closeResponse()
+-				release()
+-				if firstRefusal == nil {
+-					firstRefusal = response
+-				}
+-				if ctx.Err() != nil {
+-					break
+-				}
+-				failedAccount, refusalBody = candidate, errorBody
+-				continue
++		var errorBody []byte
++		if response.StatusCode >= http.StatusBadRequest {
++			errorBody = readCodexAPIErrorBody(ctx, response)
++		}
++		if canFailOver && codexAPIAllowanceRefused(response.StatusCode, errorBody) {
++			closeResponse()
++			release()
++			if firstRefusal == nil {
++				firstRefusal, firstRefusedAccount, firstRefusalBody = response, candidate, errorBody
++			}
++			if ctx.Err() != nil {
++				break
+ 			}
++			failedAccount, refusalBody = candidate, errorBody
++			continue
+ 		}
+ 		account = candidate
++		if response.StatusCode >= http.StatusBadRequest {
++			service.AppendCodexAPIUpstreamError(c, account, response.StatusCode, errorBody, "")
++		}
+ 		break
+ 	}
+ 	if account == nil {
+ 		if firstRefusal != nil {
++			setOpsSelectedAccount(c, firstRefusedAccount.ID, firstRefusedAccount.Platform)
++			service.SetOpsUpstreamEndpoint(c, target)
++			service.AppendCodexAPIUpstreamError(c, firstRefusedAccount, firstRefusal.StatusCode, firstRefusalBody, "")
+ 			_ = relayCodexAPIResponse(c, firstRefusal)
+ 			return
+ 		}
+@@ -305,6 +317,13 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 	}
+ 	response.Body = codexAPIObservedBody{Reader: io.TeeReader(response.Body, observer), Closer: response.Body}
+ 	relayErr := relayCodexAPIResponse(c, response)
++	// A failure inside a stream arrives after the success status. The error
++	// logger only keeps the start of a large event, so record it from here.
++	if response.StatusCode >= 200 && response.StatusCode < 300 {
++		if events := observer.Failures(); len(events) > 0 && h.recordCodexAPIStreamFailure(c, key, account, target, requestModel, 0, events...) {
++			c.Set(opsDedicatedErrorRecordedKey, true)
++		}
++	}
+ 	if c.Request.Method != http.MethodPost || response.StatusCode < 200 || response.StatusCode >= 300 {
+ 		return
+ 	}
+@@ -317,19 +336,15 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 	h.recordCodexAPIUsage(c, key, account, target, body, response.Header, start, relayErr != nil, result)
+ }
+ 
+-// readCodexAPIAllowanceError reports whether the upstream refused the request
+-// because its account has no allowance left, and returns the decoded error. The
+-// response can be relayed unchanged in both cases; after a refusal its body no
+-// longer depends on the upstream connection.
+-func readCodexAPIAllowanceError(ctx context.Context, response *http.Response) ([]byte, bool) {
+-	if response.StatusCode != http.StatusTooManyRequests {
+-		return nil, false
+-	}
++// readCodexAPIErrorBody returns the decoded body of an error response, or nil if
++// it cannot be inspected. The response can be relayed unchanged in both cases;
++// after a success its body no longer depends on the upstream connection.
++func readCodexAPIErrorBody(ctx context.Context, response *http.Response) []byte {
+ 	upstream := response.Body
+-	wire, err := io.ReadAll(io.LimitReader(upstream, codexAPIAllowanceErrorLimit+1))
+-	if err != nil || len(wire) > codexAPIAllowanceErrorLimit {
++	wire, err := io.ReadAll(io.LimitReader(upstream, codexAPIErrorBodyLimit+1))
++	if err != nil || len(wire) > codexAPIErrorBodyLimit {
+ 		response.Body = codexAPIObservedBody{Reader: io.MultiReader(bytes.NewReader(wire), upstream), Closer: upstream}
+-		return nil, false
++		return nil
+ 	}
+ 	response.Body = io.NopCloser(bytes.NewReader(wire))
+ 	inspection := (&http.Request{
+@@ -338,45 +353,113 @@ func readCodexAPIAllowanceError(ctx context.Context, response *http.Response) ([
+ 	}).WithContext(ctx)
+ 	body, err := pkghttputil.ReadRequestBodyWithPrealloc(inspection)
+ 	if err != nil {
+-		return nil, false
++		return nil
++	}
++	return body
++}
++
++// codexAPIAllowanceRefused reports whether the upstream refused the request
++// because its account has no allowance left.
++func codexAPIAllowanceRefused(status int, body []byte) bool {
++	if status != http.StatusTooManyRequests {
++		return false
+ 	}
+ 	for _, field := range []string{"error.type", "error.code"} {
+ 		switch gjson.GetBytes(body, field).String() {
+ 		case "usage_limit_reached", "usage_not_included", "insufficient_quota", "credit_balance_exhausted", "subscription_sharing_usage_limit_exceeded":
+-			return body, true
++			return true
+ 		}
+ 	}
+-	return nil, false
++	return false
+ }
+ 
+ // enqueueCodexAPIFailoverOpsEntry records an allowance error that the client
+ // does not see because another account takes over. It is queued before the next
+ // attempt, since that attempt's stream can run for minutes.
+ func (h *OpenAIGatewayHandler) enqueueCodexAPIFailoverOpsEntry(c *gin.Context, key *service.APIKey, accountID int64, target, model string, errorBody []byte) {
+-	ctx := c.Request.Context()
+ 	upstreamStatus := http.StatusTooManyRequests
++	entry := newCodexAPIOpsEntry(c, key, accountID, target, model)
++	entry.ErrorType = "upstream_error"
++	entry.Severity = classifyOpsSeverity(entry.ErrorType, upstreamStatus)
++	entry.StatusCode = http.StatusOK
++	entry.ErrorMessage = "Account has no allowance left; request continues on another account"
++	entry.ErrorBody = string(errorBody)
++	entry.UpstreamStatusCode = &upstreamStatus
++	if message := gjson.GetBytes(errorBody, "error.message").String(); message != "" {
++		entry.UpstreamErrorMessage = &message
++	}
++	enqueueOpsErrorLog(h.opsService, entry)
++}
++
++// recordCodexAPIStreamFailure records error events that the upstream sent after
++// a success status, in an SSE stream or on a WebSocket. status is the upstream's
++// HTTP status if it gave one, else zero and it is inferred from the events. It
++// reports whether an entry was queued.
++func (h *OpenAIGatewayHandler) recordCodexAPIStreamFailure(c *gin.Context, key *service.APIKey, account *service.Account, target, model string, status int, events ...[]byte) bool {
++	ctx := c.Request.Context()
++	if h.opsService == nil || !h.opsService.IsMonitoringEnabled(ctx) {
++		return false
++	}
++	failure, ok := parseCodexAPIFailure(events...)
++	if !ok || shouldSkipOpsErrorLog(ctx, h.opsService, failure.Message, failure.Message, c.Request.URL.Path) {
++		return false
++	}
++	if status == 0 {
++		status = inferStreamFailureStatus(c, failure)
++	}
++	failure.ErrorType = normalizeOpsErrorType(failure.ErrorType, failure.Code)
++	body, err := json.Marshal(gin.H{"error": gin.H{"type": failure.ErrorType, "code": failure.Code, "message": failure.Message}})
++	if err != nil {
++		return false
++	}
++	detail := string(body)
++	entry := newCodexAPIOpsEntry(c, key, account.ID, target, model)
++	entry.Stream = true
++	entry.ErrorType = failure.ErrorType
++	entry.Severity = classifyOpsSeverity(failure.ErrorType, status)
++	entry.StatusCode = status
++	entry.ErrorMessage = failure.Message
++	entry.ErrorBody = detail
++	entry.UpstreamStatusCode = &status
++	entry.UpstreamErrorMessage = &failure.Message
++	entry.UpstreamErrorDetail = &detail
++	enqueueOpsErrorLog(h.opsService, entry)
++	return true
++}
++
++// parseCodexAPIFailure reads event payloads; response.failed wins over error.
++func parseCodexAPIFailure(events ...[]byte) (parsedOpsError, bool) {
++	var frames bytes.Buffer
++	for _, event := range events {
++		_, _ = frames.WriteString("data: ")
++		if err := json.Compact(&frames, event); err != nil {
++			return parsedOpsError{}, false
++		}
++		_, _ = frames.WriteString("\n\n")
++	}
++	return parseOpsSSEFailure(frames.Bytes())
++}
++
++// newCodexAPIOpsEntry fills what an ops entry about an upstream failure takes
++// from the request.
++func newCodexAPIOpsEntry(c *gin.Context, key *service.APIKey, accountID int64, target, model string) *service.OpsInsertErrorLogInput {
++	ctx := c.Request.Context()
+ 	entry := &service.OpsInsertErrorLogInput{
+-		APIKeyID:           &key.ID,
+-		APIKeyPrefix:       keyPrefix(key.Key, 8),
+-		GroupID:            key.GroupID,
+-		AccountID:          &accountID,
+-		Platform:           key.Group.Platform,
+-		Model:              model,
+-		RequestedModel:     model,
+-		RequestPath:        c.Request.URL.Path,
+-		InboundEndpoint:    GetInboundEndpoint(c),
+-		UpstreamEndpoint:   target,
+-		UserAgent:          c.GetHeader("User-Agent"),
+-		ErrorPhase:         "upstream",
+-		ErrorType:          "upstream_error",
+-		Severity:           classifyOpsSeverity("upstream_error", upstreamStatus),
+-		StatusCode:         http.StatusOK,
+-		ErrorMessage:       "Account has no allowance left; request continues on another account",
+-		ErrorBody:          string(errorBody),
+-		ErrorSource:        "upstream_http",
+-		ErrorOwner:         "provider",
+-		UpstreamStatusCode: &upstreamStatus,
+-		CreatedAt:          time.Now(),
++		APIKeyID:         &key.ID,
++		APIKeyPrefix:     keyPrefix(key.Key, 8),
++		GroupID:          key.GroupID,
++		AccountID:        &accountID,
++		Platform:         key.Group.Platform,
++		Model:            model,
++		RequestedModel:   model,
++		RequestPath:      c.Request.URL.Path,
++		InboundEndpoint:  GetInboundEndpoint(c),
++		UpstreamEndpoint: target,
++		UserAgent:        c.GetHeader("User-Agent"),
++		ErrorPhase:       "upstream",
++		ErrorSource:      "upstream_http",
++		ErrorOwner:       "provider",
++		CreatedAt:        time.Now(),
+ 	}
+ 	entry.RequestID, _ = ctx.Value(ctxkey.RequestID).(string)
+ 	entry.ClientRequestID, _ = ctx.Value(ctxkey.ClientRequestID).(string)
+@@ -386,10 +469,7 @@ func (h *OpenAIGatewayHandler) enqueueCodexAPIFailoverOpsEntry(c *gin.Context, k
+ 	if clientIP := strings.TrimSpace(ip.GetClientIP(c)); clientIP != "" {
+ 		entry.ClientIP = &clientIP
+ 	}
+-	if message := gjson.GetBytes(errorBody, "error.message").String(); message != "" {
+-		entry.UpstreamErrorMessage = &message
+-	}
+-	enqueueOpsErrorLog(h.opsService, entry)
++	return entry
+ }
+ 
+ func (h *OpenAIGatewayHandler) recordCodexAPIUsage(c *gin.Context, key *service.APIKey, account *service.Account, target string, body []byte, headers http.Header, start time.Time, disconnected bool, result *service.OpenAIForwardResult) {
+diff --git a/backend/internal/handler/codex_api_gateway_errors_test.go b/backend/internal/handler/codex_api_gateway_errors_test.go
+new file mode 100644
+index 000000000..cd2c89898
+--- /dev/null
++++ b/backend/internal/handler/codex_api_gateway_errors_test.go
+@@ -0,0 +1,261 @@
++package handler
++
++import (
++	"errors"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	coderws "github.com/coder/websocket"
++	"github.com/stretchr/testify/require"
++)
++
++const codexAPIRefusalBody = `{"error":{"type":"invalid_request_error","code":"subscription_sharing_unsupported_capability","message":"Unsupported input","param":"input"}}`
++
++func requireCodexAPIUpstreamRow(t *testing.T, row *service.OpsInsertErrorLogInput, accountID int64) {
++	t.Helper()
++	require.NotNil(t, row.AccountID)
++	require.Equal(t, accountID, *row.AccountID)
++	require.Equal(t, "upstream", row.ErrorPhase)
++	require.Equal(t, "provider", row.ErrorOwner)
++	require.Equal(t, "upstream_http", row.ErrorSource)
++	require.False(t, row.IsBusinessLimited)
++}
++
++func codexAPIUpstreamDetail(row *service.OpsInsertErrorLogInput) string {
++	var all strings.Builder
++	for _, value := range []*string{row.UpstreamErrorDetail, row.UpstreamErrorsJSON} {
++		if value != nil {
++			_, _ = all.WriteString(*value)
++		}
++	}
++	return all.String()
++}
++
++func TestCodexAPIUpstreamHTTPErrorsAreAttributed(t *testing.T) {
++	for _, test := range []struct {
++		name     string
++		status   int
++		encoding string
++		body     string
++	}{
++		{"refused request", http.StatusBadRequest, "", codexAPIRefusalBody},
++		{"compressed", http.StatusBadRequest, "gzip", codexAPIRefusalBody},
++		{"gateway rate limit", http.StatusTooManyRequests, "", `{"error":{"code":"route_rate_limit_exceeded","message":"Unsupported input"}}`},
++		{"server error", http.StatusBadGateway, "", `{"error":{"message":"Unsupported input"}}`},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			f := newCodexAPIFailoverFixture(1)
++			body, header := test.body, http.Header{"Content-Type": {"application/json"}}
++			if test.encoding != "" {
++				body = gzipCodexAPIBody(t, body)
++				header.Set("Content-Encoding", test.encoding)
++			}
++			f.replies[1] = codexAPIReply{status: test.status, header: header, body: body}
++
++			writer, rows := f.serve(t, newCodexAPIResponsesRequest(`{"model":"gpt-5.1","input":"hello"}`))
++
++			require.Equal(t, test.status, writer.Code)
++			require.Equal(t, body, writer.Body.String())
++			require.Len(t, rows, 1)
++			requireCodexAPIUpstreamRow(t, rows[0], 1)
++			require.Equal(t, test.status, rows[0].StatusCode)
++			require.Equal(t, test.status, *rows[0].UpstreamStatusCode)
++			require.Equal(t, "Unsupported input", *rows[0].UpstreamErrorMessage)
++			require.Contains(t, codexAPIUpstreamDetail(rows[0]), "Unsupported input")
++		})
++	}
++}
++
++func TestCodexAPIUnreachableUpstreamIsAttributed(t *testing.T) {
++	f := newCodexAPIFailoverFixture(1)
++	f.replies[1] = codexAPIReply{err: errors.New("dial tcp: connection refused")}
++
++	writer, rows := f.serve(t, newCodexAPIResponsesRequest(`{"model":"gpt-5.1","input":"hello"}`))
++
++	require.Equal(t, http.StatusBadGateway, writer.Code)
++	require.Len(t, rows, 1)
++	requireCodexAPIUpstreamRow(t, rows[0], 1)
++	require.Nil(t, rows[0].UpstreamStatusCode)
++	require.Contains(t, *rows[0].UpstreamErrorMessage, "connection refused")
++}
++
++func TestCodexAPIRelayedRefusalNamesItsAccount(t *testing.T) {
++	f := newCodexAPIFailoverFixture(1, 2)
++	f.replies[1] = codexAPIReply{status: http.StatusTooManyRequests, body: codexAPIUsageLimitBody}
++	f.replies[2] = codexAPIReply{status: http.StatusTooManyRequests, body: `{"error":{"type":"usage_not_included"}}`}
++
++	writer, rows := f.serve(t, newCodexAPIResponsesRequest(`{"model":"gpt-5.1","input":"hello"}`))
++
++	require.Equal(t, codexAPIUsageLimitBody, writer.Body.String())
++	require.Len(t, rows, 2)
++	require.Equal(t, http.StatusOK, rows[0].StatusCode)
++	requireCodexAPIUpstreamRow(t, rows[1], 1)
++	require.Equal(t, http.StatusTooManyRequests, rows[1].StatusCode)
++}
++
++func TestCodexAPIStreamFailuresAreRecordedOnce(t *testing.T) {
++	// Longer than what the error logger keeps of one event.
++	padding := strings.Repeat("x", 64<<10)
++	failed := `{"type":"response.failed","response":{"instructions":"` + padding + `","error":{"type":"invalid_request_error","code":"cyber_policy","message":"Request blocked."}}}`
++	bare := `{"error":{"type":"invalid_request_error","code":"cyber_policy","message":"Request blocked."}}`
++	for _, test := range []struct{ name, stream string }{
++		{"response.failed", "event: response.failed\ndata: " + failed + "\n\n"},
++		{"error then response.failed", "event: error\ndata: " + bare + "\n\nevent: response.failed\ndata: " + failed + "\n\n"},
++		{"error named only on the event line", "event: error\ndata: " + bare + "\n\n"},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			f := newCodexAPIFailoverFixture(1)
++			f.replies[1] = codexAPIReply{status: http.StatusOK, header: http.Header{"Content-Type": {"text/event-stream"}}, body: test.stream}
++
++			writer, rows := f.serve(t, newCodexAPIResponsesRequest(`{"model":"gpt-5.1","stream":true,"input":"hello"}`))
++
++			require.Equal(t, http.StatusOK, writer.Code)
++			require.Equal(t, test.stream, writer.Body.String())
++			require.Empty(t, f.usage)
++			require.Len(t, rows, 1)
++			requireCodexAPIUpstreamRow(t, rows[0], 1)
++			require.Equal(t, http.StatusForbidden, rows[0].StatusCode)
++			require.Equal(t, "Request blocked.", rows[0].ErrorMessage)
++			require.Equal(t, "Request blocked.", *rows[0].UpstreamErrorMessage)
++			require.Contains(t, rows[0].ErrorBody, "cyber_policy")
++			require.NotContains(t, rows[0].ErrorBody, "xxxx")
++		})
++	}
++}
++
++func TestCodexAPIOwnRefusalsStayUnattributed(t *testing.T) {
++	f := newCodexAPIFailoverFixture(1)
++	f.full[1] = true
++
++	writer, rows := f.serve(t, newCodexAPIResponsesRequest(`{"model":"gpt-5.1","input":"hello"}`))
++
++	require.Equal(t, http.StatusServiceUnavailable, writer.Code)
++	require.Len(t, rows, 1)
++	require.Nil(t, rows[0].AccountID)
++	require.Equal(t, "platform", rows[0].ErrorOwner)
++	require.Nil(t, rows[0].UpstreamStatusCode)
++}
++
++func nextCodexAPIOpsRow(t *testing.T) *service.OpsInsertErrorLogInput {
++	t.Helper()
++	select {
++	case job := <-opsErrorLogQueue:
++		return job.entry
++	case <-time.After(3 * time.Second):
++		t.Fatal("no error row was queued")
++		return nil
++	}
++}
++
++// codexAPIFailingServer answers each turn with the next script, over the native
++// WebSocket or, when the gateway bridges to HTTP, with an HTTP response.
++func codexAPIFailingServer(t *testing.T, bridge bool, status int, scripts ...[]string) string {
++	t.Helper()
++	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		conn, err := coderws.Accept(w, r, nil)
++		if err != nil {
++			return
++		}
++		defer func() { _ = conn.CloseNow() }()
++		for _, script := range scripts {
++			if _, _, err := conn.Read(r.Context()); err != nil {
++				return
++			}
++			for _, event := range script {
++				_ = conn.Write(r.Context(), coderws.MessageText, []byte(event))
++			}
++		}
++		_, _, _ = conn.Read(r.Context())
++	}))
++	var requests atomic.Int64
++	upstream := codexAPIHandlerUpstream{do: func(*http.Request) (*http.Response, error) {
++		script := scripts[requests.Add(1)-1]
++		body, contentType := strings.Join(script, ""), "application/json"
++		if status == http.StatusOK {
++			body, contentType = "data: "+strings.Join(script, "\n\ndata: ")+"\n\n", "text/event-stream"
++		}
++		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {contentType}}, Body: io.NopCloser(strings.NewReader(body))}, nil
++	}}
++	router, _ := newCodexAPISlotFixture(t, native.URL, upstream, newCodexAPISlotCache(), 1, func(cfg *config.Config) {
++		if bridge {
++			cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = true
++			cfg.Gateway.OpenAIWS.HTTPBridgeThresholdBytes = 1
++		}
++	})
++	server := httptest.NewServer(router)
++	t.Cleanup(func() {
++		server.Close()
++		native.Close()
++	})
++	return "ws" + strings.TrimPrefix(server.URL, "http")
++}
++
++func TestCodexAPIWebSocketFailuresAreRecordedPerTurn(t *testing.T) {
++	const bare = `{"type":"error","error":{"type":"invalid_request_error","code":"cyber_policy","message":"Request blocked."}}`
++	const created = `{"type":"response.created","response":{"id":"resp_1"}}`
++	const failed = `{"type":"response.failed","response":{"id":"resp_1","model":"gpt-5.1","error":{"code":"cyber_policy","message":"Request blocked."}}}`
++	for name, bridge := range map[string]bool{"native": false, "http bridge": true} {
++		t.Run(name, func(t *testing.T) {
++			setupOpsErrorLogTestQueue(t, 8)
++			script := []string{created, bare, failed}
++			url := codexAPIFailingServer(t, bridge, http.StatusOK, script, script)
++			client := dialOpenAIWSUserSlotTestClient(t, url+"/v1/responses")
++			for range 2 {
++				writeOpenAIWSUserSlotTestMessage(t, client, codexAPISlotTurn)
++				for _, event := range []string{"response.created", "error", "response.failed"} {
++					requireCodexAPISlotEvent(t, client, event)
++				}
++				row := nextCodexAPIOpsRow(t)
++				requireCodexAPIUpstreamRow(t, row, 2)
++				require.Equal(t, http.StatusForbidden, row.StatusCode)
++				require.Equal(t, "Request blocked.", row.ErrorMessage)
++				require.Contains(t, row.ErrorBody, "cyber_policy")
++				require.Empty(t, opsErrorLogQueue, "one row per failed turn")
++			}
++		})
++	}
++}
++
++func TestCodexAPIWebSocketBridgeRefusalKeepsUpstreamStatusAndCode(t *testing.T) {
++	setupOpsErrorLogTestQueue(t, 8)
++	url := codexAPIFailingServer(t, true, http.StatusBadRequest, []string{codexAPIRefusalBody})
++	client := dialOpenAIWSUserSlotTestClient(t, url+"/v1/responses")
++	writeOpenAIWSUserSlotTestMessage(t, client, codexAPISlotTurn)
++	payload, err := readOpenAIWSUserSlotTestEvent(client)
++	require.NoError(t, err)
++	// The client still gets the bridge's own event.
++	require.JSONEq(t, `{"type":"error","sequence_number":0,"status":400,"error":{"type":"upstream_error","message":"Unsupported input"}}`, string(payload))
++	row := nextCodexAPIOpsRow(t)
++	requireCodexAPIUpstreamRow(t, row, 2)
++	require.Equal(t, http.StatusBadRequest, *row.UpstreamStatusCode)
++	require.Contains(t, row.ErrorBody, "subscription_sharing_unsupported_capability")
++}
++
++func TestCodexAPIWebSocketHandshakeRefusalIsAttributed(t *testing.T) {
++	setupOpsErrorLogTestQueue(t, 8)
++	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(http.StatusBadRequest)
++		_, _ = io.WriteString(w, codexAPIRefusalBody)
++	}))
++	t.Cleanup(native.Close)
++	router, _ := newCodexAPISlotFixture(t, native.URL, codexAPIHandlerUpstream{}, newCodexAPISlotCache(), 1)
++	server := httptest.NewServer(router)
++	t.Cleanup(server.Close)
++
++	ctx := t.Context()
++	_, response, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
++	require.Error(t, err)
++	require.Equal(t, http.StatusBadRequest, response.StatusCode)
++	row := nextCodexAPIOpsRow(t)
++	requireCodexAPIUpstreamRow(t, row, 2)
++	require.Equal(t, http.StatusBadRequest, *row.UpstreamStatusCode)
++	require.Equal(t, "Unsupported input", *row.UpstreamErrorMessage)
++}
+diff --git a/backend/internal/handler/codex_api_gateway_test.go b/backend/internal/handler/codex_api_gateway_test.go
+index b3f66895c..aad1a7841 100644
+--- a/backend/internal/handler/codex_api_gateway_test.go
++++ b/backend/internal/handler/codex_api_gateway_test.go
+@@ -234,8 +234,10 @@ func newCodexAPISlotFixture(t *testing.T, baseURL string, upstream service.HTTPU
+ 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+ 	t.Cleanup(billing.Stop)
+ 	gateway := service.NewOpenAIGatewayService(repo, usage, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
+-	h := &OpenAIGatewayHandler{cfg: cfg, gatewayService: gateway, billingCacheService: billing, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(slots), SSEPingFormatComment, 0)}
++	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
++	h := &OpenAIGatewayHandler{cfg: cfg, gatewayService: gateway, billingCacheService: billing, opsService: ops, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(slots), SSEPingFormatComment, 0)}
+ 	router := gin.New()
++	router.Use(OpsErrorLoggerMiddleware(ops))
+ 	for _, path := range []string{"/v1/responses", "/codex/responses", "/backend-api/codex/responses", "/v1/responses/compact", "/v1/images/generations", "/backend-api/codex/guardian"} {
+ 		router.Any(path, func(c *gin.Context) {
+ 			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 1, GroupID: &group.ID, Group: group, User: &service.User{ID: 1}})
+@@ -736,7 +738,7 @@ func TestCodexAPIAllowanceErrorWithoutServingAccount(t *testing.T) {
+ }
+ 
+ func TestCodexAPIOtherOutcomesStayOnFirstAccount(t *testing.T) {
+-	long := `{"error":{"type":"usage_limit_reached","message":"` + strings.Repeat("x", codexAPIAllowanceErrorLimit) + `"}}`
++	long := `{"error":{"type":"usage_limit_reached","message":"` + strings.Repeat("x", codexAPIErrorBodyLimit) + `"}}`
+ 	for _, test := range []struct {
+ 		name  string
+ 		body  string
+diff --git a/backend/internal/handler/codex_api_websocket.go b/backend/internal/handler/codex_api_websocket.go
+index f2a33fa04..71cd75695 100644
+--- a/backend/internal/handler/codex_api_websocket.go
++++ b/backend/internal/handler/codex_api_websocket.go
+@@ -19,6 +19,7 @@ import (
+ 	coderws "github.com/coder/websocket"
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/tidwall/gjson"
++	"github.com/tidwall/sjson"
+ 	"go.uber.org/zap"
+ )
+ 
+@@ -57,8 +58,12 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
+ 	if err != nil {
+ 		if response != nil && response.Body != nil {
+ 			defer func() { _ = response.Body.Close() }()
++			if response.StatusCode >= http.StatusBadRequest {
++				service.AppendCodexAPIUpstreamError(c, account, response.StatusCode, readCodexAPIErrorBody(ctx, response), "")
++			}
+ 			_ = relayCodexAPIResponse(c, response)
+ 		} else if ctx.Err() == nil {
++			service.AppendCodexAPIUpstreamError(c, account, 0, nil, err.Error())
+ 			h.errorResponse(c, http.StatusBadGateway, "api_error", "Codex API WebSocket connection failed")
+ 		}
+ 		return
+@@ -114,6 +119,42 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
+ 	var completedTurn openaiwsv2.RelayTurnResult
+ 	transport := h.gatewayService.CodexAPIWebSocketTransport(ctx, codexAPIWSFrameConn{upstream}, account, c.Request, target)
+ 	defer func() { _ = transport.Close() }()
++	refusals, _ := transport.(interface{ HTTPRefusal() (int, []byte) })
++	// A bare error is often repeated by the response.failed of the same turn.
++	bareError := ""
++	recordFailure := func(payload []byte) {
++		event := gjson.GetBytes(payload, "type").String()
++		if event == "response.created" {
++			bareError = ""
++		}
++		if event != "error" && event != "response.failed" {
++			return
++		}
++		failure, ok := parseCodexAPIFailure(payload)
++		if !ok {
++			return
++		}
++		repeated := event == "response.failed" && failure.Message == bareError
++		bareError = ""
++		if repeated {
++			return
++		}
++		if event == "error" {
++			bareError = failure.Message
++		}
++		status := 0
++		if refusals != nil {
++			if refusedStatus, refusedBody := refusals.HTTPRefusal(); refusedStatus > 0 {
++				status = refusedStatus
++				// The upstream's own body still has its error code.
++				if gjson.GetBytes(refusedBody, "error").IsObject() {
++					payload, _ = sjson.SetBytes(refusedBody, "type", "error")
++				}
++			}
++		}
++		model := gjson.GetBytes(payload, "response.model").String()
++		h.recordCodexAPIStreamFailure(recordContext, key, account, target, model, status, payload)
++	}
+ 	_, _ = openaiwsv2.Relay(ctx, clientConn, transport, nil, openaiwsv2.RelayOptions{
+ 		FirstMessageSent: true,
+ 		IdleTimeout:      codexAPIWebSocketIdleTimeout,
+@@ -179,6 +220,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
+ 			if turnSlots != nil {
+ 				turnSlots.observe(payload)
+ 			}
++			recordFailure(payload)
+ 			switch gjson.GetBytes(payload, "type").String() {
+ 			case "response.completed", "response.done", "response.incomplete":
+ 			default:
+diff --git a/backend/internal/service/codex_api_errors.go b/backend/internal/service/codex_api_errors.go
+new file mode 100644
+index 000000000..1effb6de0
+--- /dev/null
++++ b/backend/internal/service/codex_api_errors.go
+@@ -0,0 +1,22 @@
++package service
++
++import "github.com/gin-gonic/gin"
++
++// AppendCodexAPIUpstreamError attributes the failure the client is about to
++// receive to the account's upstream in ops records. status is zero and body is
++// empty when the upstream gave no response; message then describes why.
++func AppendCodexAPIUpstreamError(c *gin.Context, account *Account, status int, body []byte, message string) {
++	kind := "request_error"
++	if status > 0 {
++		kind = "http_error"
++	}
++	if extracted := extractOpenAISSEErrorMessage(body); extracted != "" {
++		message = extracted
++	}
++	proxyID, proxyName := opsUpstreamProxyAttribution(account)
++	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
++		Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
++		ProxyID: proxyID, ProxyName: proxyName,
++		UpstreamStatusCode: status, Kind: kind, Message: message, Detail: string(body),
++	})
++}
+diff --git a/backend/internal/service/codex_api_usage.go b/backend/internal/service/codex_api_usage.go
+index 859635ea4..9440c1efd 100644
+--- a/backend/internal/service/codex_api_usage.go
++++ b/backend/internal/service/codex_api_usage.go
+@@ -13,6 +13,7 @@ import (
+ 	"github.com/andybalholm/brotli"
+ 	"github.com/klauspost/compress/zstd"
+ 	"github.com/tidwall/gjson"
++	"github.com/tidwall/sjson"
+ )
+ 
+ const codexAPIObservationLimit = 8 << 20
+@@ -31,6 +32,9 @@ type CodexAPIUsageObserver struct {
+ 	resourceID string
+ 	onResource func(string)
+ 
++	errorEvent  []byte
++	failedEvent []byte
++
+ 	startedAt    time.Time
+ 	ttftMode     string
+ 	firstTokenMs *int
+@@ -123,6 +127,18 @@ func (o *CodexAPIUsageObserver) observe(body []byte, event string) {
+ 		if !openAIStreamEventTypeIsTerminal(eventType) {
+ 			return
+ 		}
++		if eventType == "error" || eventType == "response.failed" {
++			failure := bytes.Clone(body)
++			// The name may only be on the event line; keep it with the data.
++			if gjson.GetBytes(failure, "type").String() == "" {
++				failure, _ = sjson.SetBytes(failure, "type", eventType)
++			}
++			if eventType == "error" {
++				o.errorEvent = failure
++			} else {
++				o.failedEvent = failure
++			}
++		}
+ 	}
+ 	root := gjson.ParseBytes(body)
+ 	if response := root.Get("response"); response.IsObject() {
+@@ -170,6 +186,18 @@ func (o *CodexAPIUsageObserver) ResultForEndpoint(target string, completed bool)
+ 	return result, observed
+ }
+ 
++// Failures returns the error and response.failed events seen in a stream.
++func (o *CodexAPIUsageObserver) Failures() [][]byte {
++	_, _ = o.Result()
++	var events [][]byte
++	for _, event := range [][]byte{o.errorEvent, o.failedEvent} {
++		if event != nil {
++			events = append(events, event)
++		}
++	}
++	return events
++}
++
+ func (o *CodexAPIUsageObserver) ResourceID() string {
+ 	_, _ = o.Result()
+ 	return o.resourceID
+@@ -228,6 +256,7 @@ func (o *CodexAPIUsageObserver) Result() (*OpenAIForwardResult, bool) {
+ 		}
+ 		o.result, _ = decoded.Result()
+ 		o.resourceID = decoded.ResourceID()
++		o.errorEvent, o.failedEvent = decoded.errorEvent, decoded.failedEvent
+ 	} else if o.stream {
+ 		if len(o.buffer) > 0 {
+ 			o.line(bytes.TrimSuffix(o.buffer, []byte{'\r'}))
+diff --git a/backend/internal/service/codex_api_websocket_bridge.go b/backend/internal/service/codex_api_websocket_bridge.go
+index 69b5c58d8..5cd16cdbb 100644
+--- a/backend/internal/service/codex_api_websocket_bridge.go
++++ b/backend/internal/service/codex_api_websocket_bridge.go
+@@ -68,6 +68,10 @@ type codexAPIBridgeFrame struct {
+ 	turn       *codexAPIBridgeTurn
+ 	local      bool
+ 	keepActive bool
++	// Set on the event that reports an HTTP refusal, which keeps only the
++	// upstream's message.
++	refusedStatus int
++	refusedBody   []byte
+ }
+ 
+ // codexAPIWSHTTPBridge owns replay only for this live client connection. The
+@@ -88,6 +92,15 @@ type codexAPIWSHTTPBridge struct {
+ 	switched        time.Time
+ 	nativeAmbiguous bool
+ 	replayLimited   bool
++	// Belong to the frame ReadFrame returned last; only its caller reads them.
++	refusedStatus int
++	refusedBody   []byte
++}
++
++// HTTPRefusal returns the upstream response behind the frame just read, if that
++// frame reports a refused HTTP turn.
++func (b *codexAPIWSHTTPBridge) HTTPRefusal() (int, []byte) {
++	return b.refusedStatus, b.refusedBody
+ }
+ 
+ func (s *OpenAIGatewayService) CodexAPIWebSocketTransport(ctx context.Context, native openaiwsv2.FrameConn, account *Account, incoming *http.Request, target string) openaiwsv2.FrameConn {
+@@ -155,6 +168,7 @@ func (b *codexAPIWSHTTPBridge) ReadFrame(ctx context.Context) (coderws.MessageTy
+ 			if frame.err == nil && !frame.local {
+ 				b.observe(frame.payload, frame.turn, frame.keepActive)
+ 			}
++			b.refusedStatus, b.refusedBody = frame.refusedStatus, frame.refusedBody
+ 			return frame.kind, frame.payload, frame.err
+ 		case <-ctx.Done():
+ 			return 0, nil, ctx.Err()
+@@ -609,7 +623,7 @@ func (b *codexAPIWSHTTPBridge) streamHTTP(ctx context.Context, turn *codexAPIBri
+ 		_ = response.Body.Close()
+ 		if response.StatusCode != http.StatusTooManyRequests || gjson.GetBytes(errorBody, "error.code").String() != "gateway_busy" || attempt >= 3 || time.Since(b.switched) > time.Second {
+ 			payload := buildOpenAIWSHTTPBridgeErrorEvent(response.StatusCode, extractOpenAISSEErrorMessage(errorBody))
+-			b.emit(codexAPIBridgeFrame{kind: coderws.MessageText, payload: codexAPIEventLane(payload, turn.lane), turn: turn})
++			b.emit(codexAPIBridgeFrame{kind: coderws.MessageText, payload: codexAPIEventLane(payload, turn.lane), turn: turn, refusedStatus: response.StatusCode, refusedBody: errorBody})
+ 			return nil
+ 		}
+ 		select {
