@@ -70,6 +70,7 @@ Rows 30 to 35 were added on 2026-12-30.
 | 33: Codex API request queue | Wait for a user slot and then for the first usable account with a free slot, with upstream's queue limits, instead of refusing at once; count buffered request bytes once | Dedicated handler, slot polling helper and tests | 6 | +408 / -69 |
 | 34: Codex API backup accounts | Let OpenAI API key accounts join a Codex API group and serve through ordinary routing only when no Codex API account can: none usable, all refused (no allowance, login rejected), unreachable, or the request queue gave up | Group membership rule and ordering, dedicated handlers and tests | 10 | +373 / -50 |
 | 35: Codex API quota estimate | When a gateway cannot read `wham/usage` (no Codex login), show the estimate an outside job stored in the account's `extra.codex_api_quota_estimate` | Account usage service and test | 2 | +42 / -1 |
+| 36: Codex API refusal with a reset time | When every account refuses, relay the refusal that says when its allowance comes back, the earliest first, instead of the first one | Dedicated handler and test | 2 | +38 / -13 |
 
 ## Behavior boundaries
 

@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ovler <44089074+Ovler-Young@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:43:01 +0000
+Subject: [PATCH 36/36] fix: relay the Codex API refusal that says when the
+ allowance returns
+
+---
+ backend/internal/handler/codex_api_gateway.go | 35 ++++++++++++-------
+ .../handler/codex_api_gateway_test.go         | 16 +++++++++
+ 2 files changed, 38 insertions(+), 13 deletions(-)
+
+diff --git a/backend/internal/handler/codex_api_gateway.go b/backend/internal/handler/codex_api_gateway.go
+index 1a88a3d63e5975305434a165c38d54abfd0288df..6014d6cccfc447c985d47f76ef979c6aa28ab944 100644
+--- a/backend/internal/handler/codex_api_gateway.go
++++ b/backend/internal/handler/codex_api_gateway.go
+@@ -280,5 +280,5 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 	backup = backup && pinnedAccount == 0
+-	var account, firstRefusedAccount *service.Account
+-	var response, firstRefusal *http.Response
+-	var firstRefusalBody []byte
++	var account, refusedAccount *service.Account
++	var response, refusal *http.Response
++	var refusalBody []byte
+ 	unreachable := false
+@@ -321,4 +321,4 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 		if webSocket {
+-			var refusal *http.Response
+-			refusal, errorBody, err = h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start, canFailOver, func() {
++			var handshake *http.Response
++			handshake, errorBody, err = h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start, canFailOver, func() {
+ 				release()
+@@ -326,6 +326,6 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 			})
+-			if refusal == nil && err == nil {
++			if handshake == nil && err == nil {
+ 				return
+ 			}
+-			response = refusal
++			response = handshake
+ 		} else {
+@@ -362,4 +362,4 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 			release()
+-			if firstRefusal == nil {
+-				firstRefusal, firstRefusedAccount, firstRefusalBody = response, candidate, errorBody
++			if refusal == nil || codexAPIReturnsSooner(errorBody, refusalBody) {
++				refusal, refusedAccount, refusalBody = response, candidate, errorBody
+ 			}
+@@ -385,7 +385,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 		}
+-		if firstRefusal != nil {
+-			setOpsSelectedAccount(c, firstRefusedAccount.ID, firstRefusedAccount.Platform)
++		if refusal != nil {
++			setOpsSelectedAccount(c, refusedAccount.ID, refusedAccount.Platform)
+ 			service.SetOpsUpstreamEndpoint(c, target)
+-			service.AppendCodexAPIUpstreamError(c, firstRefusedAccount, firstRefusal.StatusCode, firstRefusalBody, "")
+-			_ = relayCodexAPIResponse(c, firstRefusal)
++			service.AppendCodexAPIUpstreamError(c, refusedAccount, refusal.StatusCode, refusalBody, "")
++			_ = relayCodexAPIResponse(c, refusal)
+ 			return
+@@ -553,2 +553,11 @@ func codexAPIRefused(status int, body []byte) bool {
+ 
++// codexAPIReturnsSooner reports whether a refusal says its allowance comes back,
++// and earlier than the other one says, if that one says it at all. When every
++// account refuses, the client gets that one and can tell when to try again.
++func codexAPIReturnsSooner(body, other []byte) bool {
++	seconds := gjson.GetBytes(body, "error.resets_in_seconds").Int()
++	kept := gjson.GetBytes(other, "error.resets_in_seconds").Int()
++	return seconds > 0 && (kept <= 0 || seconds < kept)
++}
++
+ // enqueueCodexAPIFailoverOpsEntry records a refusal that the client does not see
+diff --git a/backend/internal/handler/codex_api_gateway_test.go b/backend/internal/handler/codex_api_gateway_test.go
+index f3b2aada94857869ac3e0551a4a0d3b67c83e507..9469d587e04b8567fbe715c5b6ed9dc2251d5f32 100644
+--- a/backend/internal/handler/codex_api_gateway_test.go
++++ b/backend/internal/handler/codex_api_gateway_test.go
+@@ -1047 +1047,17 @@ func TestCodexAPIBackupIsNotChargedTwiceForTheBody(t *testing.T) {
+ }
++
++func TestCodexAPIRefusedByEveryAccountRelaysTheEarliestReset(t *testing.T) {
++	refused := func(body string) codexAPIReply {
++		return codexAPIReply{status: http.StatusTooManyRequests, body: body}
++	}
++	const unsupported = `{"error":{"type":"insufficient_quota","message":"not on this account"}}`
++	const later = `{"error":{"type":"usage_limit_reached","resets_in_seconds":7200}}`
++	const sooner = `{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}`
++	f := newCodexAPIFailoverFixture(1, 2, 3, 4)
++	f.replies[1], f.replies[2], f.replies[3], f.replies[4] = refused(unsupported), refused(later), refused(sooner), refused(unsupported)
++
++	writer, _ := f.serve(t, newCodexAPIResponsesRequest(`{"model":"gpt-5.1"}`))
++
++	require.Equal(t, http.StatusTooManyRequests, writer.Code)
++	require.Equal(t, sooner, writer.Body.String())
++}
