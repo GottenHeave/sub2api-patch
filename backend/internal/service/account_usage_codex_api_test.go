@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -181,4 +182,24 @@ func TestAccountUsageCodexAPIMissingWindows(t *testing.T) {
 			require.Nil(t, usage.SevenDay)
 		})
 	}
+}
+
+func TestAccountUsageCodexAPIShowsStoredEstimate(t *testing.T) {
+	account := newCodexModelsAPIKeyTestAccount("https://gateway.example/v1")
+	account.Type = AccountTypeCodexAPI
+	account.Extra = map[string]any{"codex_api_quota_estimate": map[string]any{
+		"fetched_at": float64(1793966400),
+		"additional_rate_limits": []any{map[string]any{
+			"limit_name": "estimate",
+			"rate_limit": map[string]any{"primary_window": map[string]any{"used_percent": float64(19), "limit_window_seconds": float64(18000)}},
+		}},
+	}}
+	gateway := newCodexModelsAPIKeyTestService(&codexModelsHTTPUpstreamStub{do: func(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	}})
+	svc := ProvideAccountUsageService(codexAPIConnectionTestRepository{account: account}, nil, nil, nil, nil, nil, nil, nil, NewUsageCache(), nil, nil, gateway, nil)
+	usage, err := svc.GetUsage(t.Context(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(1793966400), usage.CodexAPIQuota.FetchedAt)
+	require.Equal(t, float64(19), usage.CodexAPIQuota.AdditionalRateLimits[0].RateLimit.PrimaryWindow.UsedPercent)
 }
