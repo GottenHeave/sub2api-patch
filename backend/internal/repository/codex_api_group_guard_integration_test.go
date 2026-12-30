@@ -27,7 +27,7 @@ func TestCodexAPIConcurrentGroupAssignmentsStayIsolated(t *testing.T) {
 		}
 		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM groups WHERE id = $1", group.ID)
 	})
-	for _, kind := range []string{service.AccountTypeCodexAPI, service.AccountTypeAPIKey} {
+	for _, kind := range []string{service.AccountTypeCodexAPI, service.AccountTypeOAuth} {
 		account := &service.Account{Name: kind, Platform: service.PlatformOpenAI, Type: kind, Status: service.StatusActive, Credentials: map[string]any{"base_url": "https://gateway.example", "api_key": "test-key"}}
 		require.NoError(t, accounts.Create(ctx, account))
 		ids = append(ids, account.ID)
@@ -58,7 +58,7 @@ func TestCodexAPIRejectedGroupedCreateRollsBackAccount(t *testing.T) {
 	})
 	member := &service.Account{Name: name, Platform: service.PlatformOpenAI, Type: service.AccountTypeCodexAPI, Status: service.StatusActive, Credentials: map[string]any{"base_url": "https://gateway.example", "api_key": "test-key"}}
 	require.NoError(t, accounts.CreateWithAccountGroups(ctx, member, []service.AccountGroup{{GroupID: group.ID, Priority: 1}}))
-	rejected := &service.Account{Name: name, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive}
+	rejected := &service.Account{Name: name, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive}
 	require.Error(t, accounts.CreateWithAccountGroups(ctx, rejected, []service.AccountGroup{{GroupID: group.ID, Priority: 1}}))
 	var count int
 	require.NoError(t, scanSingleRow(ctx, integrationDB, "SELECT COUNT(*) FROM accounts WHERE name = $1", []any{name}, &count))
@@ -66,7 +66,7 @@ func TestCodexAPIRejectedGroupedCreateRollsBackAccount(t *testing.T) {
 }
 
 func TestCodexAPIGroupMutationIsolation(t *testing.T) {
-	for _, firstType := range []string{service.AccountTypeCodexAPI, service.AccountTypeAPIKey} {
+	for _, firstType := range []string{service.AccountTypeCodexAPI, service.AccountTypeOAuth} {
 		for _, operation := range []string{"bind-account", "bind-group", "add", "duplicate"} {
 			t.Run(firstType+"/"+operation, func(t *testing.T) {
 				ctx := context.Background()
@@ -83,7 +83,7 @@ func TestCodexAPIGroupMutationIsolation(t *testing.T) {
 				first := create(firstType)
 				otherType := service.AccountTypeCodexAPI
 				if firstType == otherType {
-					otherType = service.AccountTypeAPIKey
+					otherType = service.AccountTypeOAuth
 				}
 				other := create(otherType)
 				require.NoError(t, accounts.BindGroups(ctx, first.ID, []int64{group.ID}))
@@ -146,7 +146,7 @@ func TestCodexAPIGroupAndAccountEdits(t *testing.T) {
 		require.NoError(t, accounts.BindGroups(ctx, account.ID, []int64{group.ID}))
 		members = append(members, account)
 	}
-	members[0].Type = service.AccountTypeAPIKey
+	members[0].Type = service.AccountTypeOAuth
 	require.Error(t, accounts.Update(ctx, members[0]))
 	members[0].Type = service.AccountTypeCodexAPI
 	members[0].Platform = service.PlatformAnthropic
