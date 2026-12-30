@@ -1,28 +1,27 @@
-From 7015f253bacfc28fde7b112f7b404b965af8b8c5 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: sub2api-patch automation <actions@users.noreply.github.com>
 Date: Sat, 19 Sep 2026 07:41:22 +0000
 Subject: [PATCH] Scope outbound session identities by email and workspace
 
 ---
  .../service/account_email_identity.go         |  58 +++++
- .../service/account_email_identity_test.go    | 220 ++++++++++++++++++
+ .../service/account_email_identity_test.go    | 224 ++++++++++++++++++
  .../internal/service/account_test_service.go  |   5 +-
  ...ccount_test_service_openai_compact_test.go |  20 +-
- .../service/gateway_claude_oauth_body.go      |  50 ++--
  .../service/chat_completions_metadata_test.go |   2 +-
+ .../service/gateway_claude_oauth_body.go      |  50 ++--
  .../service/gateway_oauth_metadata_test.go    |  15 +-
- backend/internal/service/identity_service.go  |  13 +-
+ backend/internal/service/identity_service.go  |  20 +-
  .../service/identity_service_order_test.go    |   4 +-
- .../service/identity_service_other_clients_test.go | 4 +++-
  .../openai_agent_identity_compat_test.go      |   2 +
  .../internal/service/openai_compact_probe.go  |  14 +-
- 12 files changed, 349 insertions(+), 58 deletions(-)
+ 11 files changed, 353 insertions(+), 61 deletions(-)
  create mode 100644 backend/internal/service/account_email_identity.go
  create mode 100644 backend/internal/service/account_email_identity_test.go
 
 diff --git a/backend/internal/service/account_email_identity.go b/backend/internal/service/account_email_identity.go
 new file mode 100644
-index 000000000..0e689d4bf
+index 0000000000000000000000000000000000000000..0e689d4bf404d42c12d4c5cde4b4a143ec0d0c85
 --- /dev/null
 +++ b/backend/internal/service/account_email_identity.go
 @@ -0,0 +1,58 @@
@@ -86,10 +85,10 @@ index 000000000..0e689d4bf
 +}
 diff --git a/backend/internal/service/account_email_identity_test.go b/backend/internal/service/account_email_identity_test.go
 new file mode 100644
-index 000000000..1006bf729
+index 0000000000000000000000000000000000000000..677e77f96a408a008a35275a86bc6ea4dada47c3
 --- /dev/null
 +++ b/backend/internal/service/account_email_identity_test.go
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,224 @@
 +package service
 +
 +import (
@@ -120,13 +119,17 @@ index 000000000..1006bf729
 +	require.Equal(t, string(first), string(second))
 +}
 +
-+func TestEmailIdentityClaudeMissingEmailPreservesMetadata(t *testing.T) {
++func TestEmailIdentityClaudeMissingEmailKeepsSessionID(t *testing.T) {
 +	account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{"session_id_masking_enabled": true}}
-+	body := []byte(`{"metadata":{"user_id":"{\"device_id\":\"client\",\"account_uuid\":\"workspace\",\"session_id\":\"7578cf37-aaca-46e4-a45c-71285d9dbb83\"}"}}`)
++	body := []byte(`{"metadata":{"user_id":"{\"device_id\":\"client\",\"account_uuid\":\"\",\"session_id\":\"7578cf37-aaca-46e4-a45c-71285d9dbb83\"}"}}`)
 +	identity := NewIdentityService(&identityCacheStub{})
-+	got, err := identity.RewriteUserIDWithMasking(context.Background(), body, account, "workspace", "client", "claude-cli/2.1.78")
++	got, err := identity.RewriteUserIDWithMasking(context.Background(), body, account, "workspace", "account-device", "claude-cli/2.1.78")
 +	require.NoError(t, err)
-+	require.Equal(t, string(body), string(got))
++	user := ParseMetadataUserID(gjson.GetBytes(got, "metadata.user_id").String())
++	require.NotNil(t, user)
++	require.Equal(t, "account-device", user.DeviceID)
++	require.Equal(t, "workspace", user.AccountUUID)
++	require.Equal(t, "7578cf37-aaca-46e4-a45c-71285d9dbb83", user.SessionID)
 +	gateway := &GatewayService{}
 +	require.Empty(t, gateway.buildOAuthMetadataUserID(&ParsedRequest{}, account, &Fingerprint{ClientID: "client"}))
 +	require.Empty(t, gateway.buildOAuthMetadataUserIDFromBody(context.Background(), account, &Fingerprint{ClientID: "client"}, []byte(`{"messages":[]}`)))
@@ -311,10 +314,10 @@ index 000000000..1006bf729
 +	}
 +}
 diff --git a/backend/internal/service/account_test_service.go b/backend/internal/service/account_test_service.go
-index ffae4ce8b..033151d2a 100644
+index 4b1b8ecc84d683f8e2eba06eb4c9a9e92fa5759d..5a41302ffddac970b05cdcfdf0e1e66aca9ed7a1 100644
 --- a/backend/internal/service/account_test_service.go
 +++ b/backend/internal/service/account_test_service.go
-@@ -2062,6 +2062,10 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
+@@ -2310,6 +2310,10 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
  		}
  		credentialAccount = resolved
  	}
@@ -325,7 +328,7 @@ index ffae4ce8b..033151d2a 100644
  
  	authToken := ""
  	apiURL := ""
-@@ -2137,7 +2141,6 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
+@@ -2385,7 +2389,6 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
  	if isOAuth {
  		enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
  	}
@@ -334,7 +337,7 @@ index ffae4ce8b..033151d2a 100644
  	req.Header.Set("Conversation_ID", probeSessionID)
  
 diff --git a/backend/internal/service/account_test_service_openai_compact_test.go b/backend/internal/service/account_test_service_openai_compact_test.go
-index aa2b5f70b..0f4ee5a7e 100644
+index aa2b5f70bd86c1a91d713bb835ce1b0bf06bc746..0f4ee5a7e3a329dc80a3a69dfeb05cbd0521ca36 100644
 --- a/backend/internal/service/account_test_service_openai_compact_test.go
 +++ b/backend/internal/service/account_test_service_openai_compact_test.go
 @@ -34,6 +34,7 @@ func TestAccountTestService_TestAccountConnection_OpenAICompactOAuthSuccessPersi
@@ -407,11 +410,24 @@ index aa2b5f70b..0f4ee5a7e 100644
 -	require.Equal(t, compactProbeSessionID(7), compactProbeSessionID(7), "同账号应稳定复用同一会话")
 -	require.NotEqual(t, compactProbeSessionID(7), compactProbeSessionID(8))
  }
+diff --git a/backend/internal/service/chat_completions_metadata_test.go b/backend/internal/service/chat_completions_metadata_test.go
+index 951c8f9970ef92ea1c35f4d869a9fbff481ce1a5..d6bef825b45056ab75671c70ff4c920aa72f6669 100644
+--- a/backend/internal/service/chat_completions_metadata_test.go
++++ b/backend/internal/service/chat_completions_metadata_test.go
+@@ -149,7 +149,7 @@ func TestForwardAsChatCompletions_OAuthAccountKeepsSynthesizedMetadataUserID(t *
+ 				UserAgent: "claude-cli/2.9.0 (external, cli)", ClientID: "test-client", UpdatedAt: time.Now().Unix(),
+ 			}}),
+ 		}
+-		account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "tok"}}
++		account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "tok", "email": "owner@example.com"}}
+ 		_, err := svc.ForwardAsChatCompletions(context.Background(), chatMetaContext(body), account, body, nil)
+ 		require.NoError(t, err)
+ 		require.NotEmpty(t, upstream.lastBody)
 diff --git a/backend/internal/service/gateway_claude_oauth_body.go b/backend/internal/service/gateway_claude_oauth_body.go
-index e98b967e2..1d2692fdd 100644
+index 11b99d466264283c7d109dfb700164f70f7e8ba1..29da784517cdd0b18130ae6477937539d15b761a 100644
 --- a/backend/internal/service/gateway_claude_oauth_body.go
 +++ b/backend/internal/service/gateway_claude_oauth_body.go
-@@ -327,6 +327,14 @@ func (s *GatewayService) buildOAuthMetadataUserID(parsed *ParsedRequest, account
+@@ -333,6 +333,14 @@ func (s *GatewayService) buildOAuthMetadataUserID(parsed *ParsedRequest, account
  	if parsed.MetadataUserID != "" {
  		return ""
  	}
@@ -426,7 +442,7 @@ index e98b967e2..1d2692fdd 100644
  
  	userID := strings.TrimSpace(account.GetClaudeUserID())
  	if userID == "" && fp != nil {
-@@ -338,14 +346,6 @@ func (s *GatewayService) buildOAuthMetadataUserID(parsed *ParsedRequest, account
+@@ -344,14 +352,6 @@ func (s *GatewayService) buildOAuthMetadataUserID(parsed *ParsedRequest, account
  		userID = generateClientID()
  	}
  
@@ -441,7 +457,7 @@ index e98b967e2..1d2692fdd 100644
  	sessionID := generateSessionUUID(seed)
  
  	// 根据指纹 UA 版本选择输出格式
-@@ -454,6 +454,14 @@ func (s *GatewayService) buildOAuthMetadataUserIDFromBody(
+@@ -458,6 +458,14 @@ func (s *GatewayService) buildOAuthMetadataUserIDFromBody(
  	if existing := gjson.GetBytes(body, "metadata.user_id").String(); existing != "" {
  		return ""
  	}
@@ -456,7 +472,7 @@ index e98b967e2..1d2692fdd 100644
  
  	userID := strings.TrimSpace(account.GetClaudeUserID())
  	if userID == "" && fp != nil {
-@@ -463,13 +471,6 @@ func (s *GatewayService) buildOAuthMetadataUserIDFromBody(
+@@ -467,13 +475,6 @@ func (s *GatewayService) buildOAuthMetadataUserIDFromBody(
  		userID = generateClientID()
  	}
  
@@ -470,7 +486,7 @@ index e98b967e2..1d2692fdd 100644
  	sessionID := generateSessionUUID(seed)
  
  	var uaVersion string
-@@ -480,22 +481,9 @@ func (s *GatewayService) buildOAuthMetadataUserIDFromBody(
+@@ -484,22 +485,9 @@ func (s *GatewayService) buildOAuthMetadataUserIDFromBody(
  	return FormatMetadataUserID(userID, accountUUID, sessionID, uaVersion)
  }
  
@@ -496,16 +512,8 @@ index e98b967e2..1d2692fdd 100644
  }
  
  // sessionContextDiscriminator 把请求上下文（客户端 IP / 归一化 UA / API Key ID）拼成
-diff --git a/backend/internal/service/chat_completions_metadata_test.go b/backend/internal/service/chat_completions_metadata_test.go
---- a/backend/internal/service/chat_completions_metadata_test.go
-+++ b/backend/internal/service/chat_completions_metadata_test.go
-@@ -151,3 +151,3 @@ func TestForwardAsChatCompletions_OAuthAccountKeepsSynthesizedMetadataUserID(t *testing.T) {
--		account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "tok"}}
-+		account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "tok", "email": "owner@example.com"}}
- 		_, err := svc.ForwardAsChatCompletions(context.Background(), chatMetaContext(body), account, body, nil)
- 		require.NoError(t, err)
 diff --git a/backend/internal/service/gateway_oauth_metadata_test.go b/backend/internal/service/gateway_oauth_metadata_test.go
-index 09c4b9c03..86776e2df 100644
+index 09c4b9c031ab4784b948ab7e61089ac4e21b2828..86776e2dfd630757cec2f604134de9f04f244fc8 100644
 --- a/backend/internal/service/gateway_oauth_metadata_test.go
 +++ b/backend/internal/service/gateway_oauth_metadata_test.go
 @@ -17,9 +17,10 @@ func TestBuildOAuthMetadataUserID_FallbackWithoutAccountUUID(t *testing.T) {
@@ -546,10 +554,10 @@ index 09c4b9c03..86776e2df 100644
  
  	mustParse := func(body string) *ParsedRequest {
 diff --git a/backend/internal/service/identity_service.go b/backend/internal/service/identity_service.go
-index d117f720c..fb6e39b5b 100644
+index 5f7e8b872d7b8b07c915b9e9ca17420cc98714a7..3932b5ec285e67e16f499bb91699a97be0c2fc36 100644
 --- a/backend/internal/service/identity_service.go
 +++ b/backend/internal/service/identity_service.go
-@@ -351,7 +351,7 @@ func (s *IdentityService) ApplyFingerprint(req *http.Request, fp *Fingerprint) {
+@@ -418,7 +418,7 @@ func (s *IdentityService) ApplyFingerprint(req *http.Request, fp *Fingerprint) {
  //
  // 重要：此函数使用 json.RawMessage 保留其他字段的原始字节，
  // 避免重新序列化导致 thinking 块等内容被修改。
@@ -558,34 +566,50 @@ index d117f720c..fb6e39b5b 100644
  	if len(body) == 0 || accountUUID == "" || cachedClientID == "" {
  		return body, nil
  	}
-@@ -381,8 +381,10 @@ func (s *IdentityService) RewriteUserID(body []byte, accountID int64, accountUUI
+@@ -446,15 +446,16 @@ func (s *IdentityService) RewriteUserID(body []byte, accountID int64, accountUUI
+ 		return body, nil
+ 	}
  
- 	sessionTail := parsed.SessionID // 原始session UUID
- 
+-	sessionTail := parsed.SessionID // 原始session UUID
+-
 -	// 生成新的session hash: SHA256(accountID::sessionTail) -> UUID格式
 -	seed := fmt.Sprintf("%d::%s", accountID, sessionTail)
-+	seed, err := accountEmailIdentitySeed(account, "claude-session-rewrite", sessionTail)
-+	if err != nil {
-+		return body, nil
+-	newSessionHash := generateUUIDFromSeed(seed)
++	// The session ID is derived from the account email and is kept as sent without
++	// one. The device ID and account UUID do not depend on it.
++	sessionID := parsed.SessionID
++	if seed, err := accountEmailIdentitySeed(account, "claude-session-rewrite", sessionID); err == nil {
++		sessionID = generateUUIDFromSeed(seed)
 +	}
- 	newSessionHash := generateUUIDFromSeed(seed)
  
  	// 根据客户端版本选择输出格式
-@@ -406,8 +408,11 @@ func (s *IdentityService) RewriteUserID(body []byte, accountID int64, accountUUI
- // 重要：此函数使用 json.RawMessage 保留其他字段的原始字节，
+ 	version := ExtractCLIVersion(fingerprintUA)
+-	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, newSessionHash, version)
++	newUserID := FormatMetadataUserID(cachedClientID, accountUUID, sessionID, version)
+ 	if newUserID == userID {
+ 		return body, nil
+ 	}
+@@ -474,7 +475,7 @@ func (s *IdentityService) RewriteUserID(body []byte, accountID int64, accountUUI
  // 避免重新序列化导致 thinking 块等内容被修改。
  func (s *IdentityService) RewriteUserIDWithMasking(ctx context.Context, body []byte, account *Account, accountUUID, cachedClientID, fingerprintUA string) ([]byte, error) {
-+	if _, err := accountEmailIdentitySeed(account, "claude-session-rewrite"); err != nil {
-+		return body, nil
-+	}
  	// 先执行常规的 RewriteUserID 逻辑
 -	newBody, err := s.RewriteUserID(body, account.ID, accountUUID, cachedClientID, fingerprintUA)
 +	newBody, err := s.RewriteUserID(body, account, accountUUID, cachedClientID, fingerprintUA)
  	if err != nil {
  		return newBody, err
  	}
+@@ -483,6 +484,9 @@ func (s *IdentityService) RewriteUserIDWithMasking(ctx context.Context, body []b
+ 	if !account.IsSessionIDMaskingEnabled() {
+ 		return newBody, nil
+ 	}
++	if _, err := accountEmailIdentitySeed(account, "claude-session-rewrite"); err != nil {
++		return newBody, nil
++	}
+ 
+ 	metadata := gjson.GetBytes(newBody, "metadata")
+ 	if !metadata.Exists() || metadata.Type == gjson.Null {
 diff --git a/backend/internal/service/identity_service_order_test.go b/backend/internal/service/identity_service_order_test.go
-index d1e122741..f20550302 100644
+index d1e12274127c698ffd77e443775f8040942876cd..f2055030212bd2292d4f2981ca065dcad724b4da 100644
 --- a/backend/internal/service/identity_service_order_test.go
 +++ b/backend/internal/service/identity_service_order_test.go
 @@ -38,7 +38,8 @@ func TestIdentityService_RewriteUserID_PreservesTopLevelFieldOrder(t *testing.T)
@@ -606,37 +630,8 @@ index d1e122741..f20550302 100644
  			"session_id_masking_enabled": true,
  		},
  	}
-diff --git a/backend/internal/service/identity_service_other_clients_test.go b/backend/internal/service/identity_service_other_clients_test.go
-index 6005d2a07..558f62abd 100644
---- a/backend/internal/service/identity_service_other_clients_test.go
-+++ b/backend/internal/service/identity_service_other_clients_test.go
-@@ -54,7 +54,7 @@ func TestClaudeCodeRequestKeepsItsIdentityAfterOtherClients(t *testing.T) {
- 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
- 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
- 		c.Request.Header = headers.Clone()
--		account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{"account_uuid": "acc-1"}}
-+		account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{"account_uuid": "acc-1", "email_address": "owner@example.com"}}
- 		body := []byte(`{"model":"claude-haiku-4-5","system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.81; cc_entrypoint=cli; cch=00000;"}],"metadata":{"user_id":"{\"device_id\":\"d\",\"account_uuid\":\"\",\"session_id\":\"0b0f4f6e-6c1c-4a53-9c43-3c2f6a5d9b01\"}"},"messages":[{"role":"user","content":"hi"}]}`)
- 		var req *http.Request
- 		var wireBody []byte
-@@ -95,6 +95,7 @@ func TestClaudeCodeRequestKeepsItsIdentityAfterOtherClients(t *testing.T) {
- 						clientID := cache.fingerprint.ClientID
- 						got, userID := send(t, cache, sdkHeaders(cli.UserAgent, cli), countTokens, false)
- 						requireIdentity(t, want, got)
-+						require.Equal(t, "acc-1", gjson.Get(userID, "account_uuid").String())
- 						require.Equal(t, clientID, gjson.Get(userID, "device_id").String())
- 					}
- 				})
-@@ -116,6 +117,7 @@ func TestClaudeCodeRequestKeepsItsIdentityAfterOtherClients(t *testing.T) {
- 					}
- 					got, userID := send(t, cache, headers, countTokens, false)
- 					requireIdentity(t, want, got)
-+					require.Equal(t, "acc-1", gjson.Get(userID, "account_uuid").String())
- 					require.Equal(t, "client-1", gjson.Get(userID, "device_id").String())
- 				})
- 			}
 diff --git a/backend/internal/service/openai_agent_identity_compat_test.go b/backend/internal/service/openai_agent_identity_compat_test.go
-index c576a4c40..f55bcc968 100644
+index c576a4c40460edb57827539a42697b6545a45831..f55bcc96862537ae549fbac40aae713f6fdb373f 100644
 --- a/backend/internal/service/openai_agent_identity_compat_test.go
 +++ b/backend/internal/service/openai_agent_identity_compat_test.go
 @@ -29,6 +29,7 @@ func TestAccountTestServiceOpenAICompactAgentIdentityUsesFreshAssertion(t *testi
@@ -656,7 +651,7 @@ index c576a4c40..f55bcc968 100644
  			"agent_runtime_id":   key.runtimeID,
  			"agent_private_key":  privateKey,
 diff --git a/backend/internal/service/openai_compact_probe.go b/backend/internal/service/openai_compact_probe.go
-index 9d5e8ccad..fe8674771 100644
+index 9d5e8ccad444a6f2585a6e1d6f7cf5dbf9b582f7..fe8674771b59c0b8ca070a72d5a15cf5b2c2461f 100644
 --- a/backend/internal/service/openai_compact_probe.go
 +++ b/backend/internal/service/openai_compact_probe.go
 @@ -153,14 +153,10 @@ func mergeExtraUpdates(base map[string]any, more map[string]any) map[string]any
@@ -679,6 +674,3 @@ index 9d5e8ccad..fe8674771 100644
 -	return deriveStableUUIDv4("sub2api:codex-compact-probe:v1:" + strconv.FormatInt(accountID, 10))
 +	return deriveStableUUIDv4(seed), nil
  }
--- 
-2.43.0
-

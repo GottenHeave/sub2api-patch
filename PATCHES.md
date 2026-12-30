@@ -48,7 +48,7 @@ Rows 30 to 35 were added on 2026-12-30.
 | 11: Caller prompts | Preserve non-empty system or developer prompts in transformed, raw passthrough and Responses-shaped requests | `service/openai_codex_transform.go`, gateway forward/passthrough/request-body helpers and prompt tests | 5 | +313 / -14 |
 | 12: Outbound instruction text | Remove product tags, deduplicate by instruction text, and use `namespace__pi` for the reserved Python tool alias | Codex transforms, tool names, Messages bridge/todo guidance, and tests | 13 | +140 / -52 |
 | 13: Turn-state ownership | Scope cached state to resolved credentials and strip known foreign echoes using actual delivered headers | Turn-state helpers, HTTP passthrough, WS forwarding/cache, and tests | 15 | +431 / -66 |
-| 14: Email-scoped sessions | Derive Compact and Claude session identities from account email and workspace instead of local rows | Shared email helper, Compact probe, Claude rewrite/synthesis, and tests | 10 | +345 / -56 |
+| 14: Email-scoped sessions | Derive Compact and Claude session identities from account email and workspace instead of local rows | Shared email helper, Compact probe, Claude rewrite/synthesis, and tests | 11 | +353 / -61 |
 | 15: Heartbeat test timing | Use virtual time to exercise idle SSE comments without wall-clock scheduling assumptions | `service/gemini_sse_comment_compat_test.go` only | 1 | +17 / -12 |
 | 16: Behavior-focused tests | Remove incidental request ordering, internal encoding and wording constraints while retaining routing, isolation and data-preservation checks | Eight audio, realtime and identity test files only | 8 | +67 / -42 |
 | 17: Dedicated Codex API accounts | Forward native/public Responses and model catalogs without local protocol transforms; enforce dedicated groups and credential validity | New handler/service/repository helpers and tests, guarded account/group/transport/routes/billing changes, account UI | 55 | +2448 / -58 |
@@ -94,7 +94,8 @@ Rows 30 to 35 were added on 2026-12-30.
   native direct-WS fingerprint behavior is unchanged.
 - Email-derived identities preserve mailbox local-part case and normalize only
   domain case and outer whitespace. Missing/invalid email stops Compact before
-  forwarding; Claude preserves caller metadata and skips optional synthesis.
+  forwarding; Claude keeps the caller's session ID and skips optional synthesis,
+  while the device ID and account UUID are still the account's.
   Credit-redemption IDs and internal row-owned keys are unchanged.
 - Codex API accounts use the OpenAI-only string type `codex-api` and dedicated
   groups. Configure the gateway deployment URL and gateway key, then bind the
