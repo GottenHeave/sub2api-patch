@@ -31,7 +31,7 @@ Row 23 was added on 2026-10-19 for connection-local large-request HTTP bridging.
 Row 24 was added on 2026-11-06 for Codex API subscription quota in account usage.
 Row 25 was added on 2026-11-17 as a temporary GPT-6.2 Sol/Astra import.
 Rows 28 and 29 were added on 2026-12-26.
-Row 30 was added on 2026-12-30.
+Rows 30 and 31 were added on 2026-12-30.
 
 | Patch | Purpose | Affected scope | Files | Diff |
 | --- | --- | --- | ---: | ---: |
@@ -65,6 +65,7 @@ Row 30 was added on 2026-12-30.
 | 28: Codex API request body errors | Answer exhausted body buffering with 503 and Retry-After and an oversized decoded body with 413; log one line per rejected body | Dedicated handler and its test | 2 | +109 / -3 |
 | 29: Codex API allowance failover | Serve a request from the next usable account when one refuses it because no allowance is left; record the refusal for monitoring | Dedicated handler and its test | 2 | +482 / -24 |
 | 30: Codex API session sharing | Divide Responses sessions among accounts tied for first place, by session id; move a Sign in with ChatGPT usage-limit refusal to the next account | Dedicated handler, group ordering and their tests | 4 | +106 / -10 |
+| 31: Codex API WebSocket turn slots | Hold the user and account concurrency slots of a Responses WebSocket only while a turn is generating | Dedicated handlers, turn hooks in the shared WS relay, and tests | 7 | +652 / -15 |
 
 ## Behavior boundaries
 
@@ -122,6 +123,15 @@ Row 30 was added on 2026-12-30.
   use a single account. A WebSocket stays on one account because earlier turns
   and response references belong to it. Before each further attempt an ops error
   row is queued for the refused account, with status 200 and upstream status 429.
+- A Codex API Responses WebSocket takes a user slot and an account slot for its
+  handshake, returns them once it is open, and takes both again for each turn
+  until the last active response has ended. Overlapping responses on one
+  connection share the slots. A turn waits up to 60 seconds for each slot, the
+  wait other WebSocket turns use for the user slot; without one the connection
+  closes with 1013 before the turn reaches the gateway. The turn of a client
+  that leaves during the wait is dropped. Guardian, Realtime and
+  Live connections hold their slots until they close. The gateway's own
+  concurrency limit still counts every open connection.
 - Dedicated Responses WS requests at the shared bridge threshold, 15 MiB by
   default, can switch to HTTP. Complete matching history is retained only on
   that live connection and stream; missing history fails explicitly. After
@@ -146,7 +156,7 @@ Row 30 was added on 2026-12-30.
 
 ## Applying selected capabilities
 
-Apply patches in numerical order. The complete series contains all 29 patches.
+Apply patches in numerical order. The complete series contains all 31 patches.
 For separate capabilities:
 
 - STT: 3, 4, 5, 6. Patch 3 supplies cached-token compatibility, not audio pricing.
@@ -190,11 +200,13 @@ For separate capabilities:
 - Patch 26 keeps reset-credit operations out of public inference routes. The
   gateway must permit the restricted usage, credit-list and consume endpoints.
   Refreshing the quota does not redeem a credit.
-  All 29 patches are applied; no automatic duplicate skipping is enabled.
+  All 31 patches are applied; no automatic duplicate skipping is enabled.
 - Patch 28 follows patch 27 and changes only how the dedicated handler reports
   and logs request bodies it rejects.
 - Patch 29 follows patch 28 and changes account selection in the same handler for
   allowance refusals. No schema, billing or account-order changes.
+- Patch 31 follows patch 30 and uses the turn slot wait from upstream's WebSocket
+  handler. The connection limit per API key and the idle timeout are unchanged.
 - GPT-6 Sol/Luna and Claude Opus 5.5 support now comes from upstream; the early
   downstream import is no longer needed.
 

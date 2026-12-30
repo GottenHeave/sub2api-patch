@@ -1,0 +1,777 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sub2api-patch automation <actions@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:02:32 +0000
+Subject: [PATCH 31/31] feat: hold Codex API WebSocket slots only during turns
+
+A Responses WebSocket occupied one user slot and one account slot from its
+handshake until it closed. Each response.create now takes both slots and the
+terminal event of the last active response returns them, on the native
+transport and on the HTTP bridge.
+
+A turn that finds no free slot waits as long as other WebSocket turns do. The
+client is still read during the wait, so pings are answered and the turn of a
+client that leaves is not sent. If no slot becomes free, the connection closes
+with 1013: the client reconnects with its full input and any account can be
+selected. Realtime and guardian connections keep their slots until they close.
+---
+ backend/internal/handler/codex_api_gateway.go |   9 +-
+ .../handler/codex_api_gateway_test.go         |  11 +-
+ .../internal/handler/codex_api_websocket.go   |  28 +-
+ .../handler/codex_api_websocket_slots.go      | 204 ++++++++++
+ .../handler/codex_api_websocket_slots_test.go | 385 ++++++++++++++++++
+ .../server/routes/codex_api_gateway_test.go   |  13 +-
+ .../service/openai_ws_v2/passthrough_relay.go |  17 +-
+ 7 files changed, 652 insertions(+), 15 deletions(-)
+
+diff --git a/backend/internal/handler/codex_api_gateway.go b/backend/internal/handler/codex_api_gateway.go
+index 331bea321c47be0499729b428a04c1063d794497..8863d1d5561a1d5b966360f56bfd05cb82b2a85b 100644
+--- a/backend/internal/handler/codex_api_gateway.go
++++ b/backend/internal/handler/codex_api_gateway.go
+@@ -110,2 +110,3 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 	}
++	userRelease = sync.OnceFunc(userRelease)
+ 	defer userRelease()
+@@ -218,3 +219,4 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 		}
+-		// Released early on failover, otherwise when the request ends.
++		// Released early on failover and by an idle WebSocket, otherwise when the
++		// request ends.
+ 		release = sync.OnceFunc(release)
+@@ -222,3 +224,6 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 		if service.CodexAPIWebSocketRequest(c.Request) {
+-			h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start)
++			h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start, func() {
++				release()
++				userRelease()
++			})
+ 			return
+diff --git a/backend/internal/handler/codex_api_gateway_test.go b/backend/internal/handler/codex_api_gateway_test.go
+index 92d7734ef7e228348d79547536eb14c70a3dbf3f..b3f66895c5a310ade642ddbe70b3dbb70710e1c3 100644
+--- a/backend/internal/handler/codex_api_gateway_test.go
++++ b/backend/internal/handler/codex_api_gateway_test.go
+@@ -217,2 +217,8 @@ func newCodexAPITimingFixture(t *testing.T, baseURL string, upstream service.HTT
+ 	t.Helper()
++	return newCodexAPISlotFixture(t, baseURL, upstream, newCodexAPISlotCache(), 1, configure...)
++}
++
++// The account always has a concurrency limit of 1.
++func newCodexAPISlotFixture(t *testing.T, baseURL string, upstream service.HTTPUpstream, slots service.ConcurrencyCache, userLimit int, configure ...func(*config.Config)) (*gin.Engine, <-chan *service.UsageLog) {
++	t.Helper()
+ 	cfg := &config.Config{RunMode: config.RunModeSimple}
+@@ -230,9 +236,8 @@ func newCodexAPITimingFixture(t *testing.T, baseURL string, upstream service.HTT
+ 	gateway := service.NewOpenAIGatewayService(repo, usage, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
+-	slots := &helperConcurrencyCacheStub{userSeq: []bool{true}, accountSeq: []bool{true}}
+ 	h := &OpenAIGatewayHandler{cfg: cfg, gatewayService: gateway, billingCacheService: billing, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(slots), SSEPingFormatComment, 0)}
+ 	router := gin.New()
+-	for _, path := range []string{"/v1/responses", "/codex/responses", "/backend-api/codex/responses", "/v1/responses/compact", "/v1/images/generations"} {
++	for _, path := range []string{"/v1/responses", "/codex/responses", "/backend-api/codex/responses", "/v1/responses/compact", "/v1/images/generations", "/backend-api/codex/guardian"} {
+ 		router.Any(path, func(c *gin.Context) {
+ 			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 1, GroupID: &group.ID, Group: group, User: &service.User{ID: 1}})
+-			c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 1, Concurrency: 1})
++			c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 1, Concurrency: userLimit})
+ 		}, h.CodexAPIDispatch)
+diff --git a/backend/internal/handler/codex_api_websocket.go b/backend/internal/handler/codex_api_websocket.go
+index 2e1548dc768a58675d8671eac55961c154a288bf..f2a33fa048b6311989ab6ca9ab3938bce6f70e5f 100644
+--- a/backend/internal/handler/codex_api_websocket.go
++++ b/backend/internal/handler/codex_api_websocket.go
+@@ -24,2 +24,4 @@ import (
+ 
++var codexAPIWebSocketIdleTimeout = 5 * time.Minute
++
+ type codexAPIWSFrameConn struct {
+@@ -38,3 +40,3 @@ func (c codexAPIWSFrameConn) Close() error { return c.conn.CloseNow() }
+ 
+-func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *service.APIKey, subject middleware2.AuthSubject, account *service.Account, target string, start time.Time) {
++func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *service.APIKey, subject middleware2.AuthSubject, account *service.Account, target string, start time.Time, releaseSlots func()) {
+ 	ctx := c.Request.Context()
+@@ -95,2 +97,17 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
+ 	}()
++	clientConn := openaiwsv2.FrameConn(codexAPIWSFrameConn{client})
++	var turnSlots *codexAPITurnSlots
++	var beforeTurnWrite func(context.Context) error
++	var onTurnRejected func()
++	if codexAPITurnBasedWebSocket(target) {
++		// The handshake slots selected an account with room. From here on each
++		// turn takes its own.
++		releaseSlots()
++		turnSlots = &codexAPITurnSlots{acquire: func(turnCtx context.Context) (func(), error) {
++			return h.acquireCodexAPITurnSlots(turnCtx, readContext, client, key, subject, account)
++		}}
++		defer turnSlots.close()
++		turnConn := &codexAPITurnSlotConn{codexAPIWSFrameConn: codexAPIWSFrameConn{client}, slots: turnSlots}
++		clientConn, beforeTurnWrite, onTurnRejected = turnConn, turnConn.beginTurn, turnSlots.reject
++	}
+ 	lastBilledID := ""
+@@ -99,5 +116,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
+ 	defer func() { _ = transport.Close() }()
+-	_, _ = openaiwsv2.Relay(ctx, codexAPIWSFrameConn{client}, transport, nil, openaiwsv2.RelayOptions{
++	_, _ = openaiwsv2.Relay(ctx, clientConn, transport, nil, openaiwsv2.RelayOptions{
+ 		FirstMessageSent: true,
+-		IdleTimeout:      5 * time.Minute,
++		IdleTimeout:      codexAPIWebSocketIdleTimeout,
++		BeforeTurnWrite:  beforeTurnWrite,
++		OnTurnRejected:   onTurnRejected,
+ 		ReadClientFrame: func(frameCtx context.Context, conn openaiwsv2.FrameConn) (coderws.MessageType, []byte, error) {
+@@ -159,2 +178,5 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
+ 		BeforeClientWrite: func(_ coderws.MessageType, payload []byte) {
++			if turnSlots != nil {
++				turnSlots.observe(payload)
++			}
+ 			switch gjson.GetBytes(payload, "type").String() {
+diff --git a/backend/internal/handler/codex_api_websocket_slots.go b/backend/internal/handler/codex_api_websocket_slots.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a59b77f5b7b2b64d0e9ef9da7bb733411eaf83ec
+--- /dev/null
++++ b/backend/internal/handler/codex_api_websocket_slots.go
+@@ -0,0 +1,204 @@
++package handler
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"sync"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
++	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	coderws "github.com/coder/websocket"
++	"github.com/gin-gonic/gin"
++	"github.com/tidwall/gjson"
++	"go.uber.org/zap"
++)
++
++// codexAPITurnSlots holds the user and account slots of one Responses WebSocket
++// only while it generates. An idle connection holds none.
++//
++// begin and reject run on the client reader. observe runs on the upstream reader
++// before each frame is written to the client, so a client that answers a terminal
++// event at once finds the slots already released.
++type codexAPITurnSlots struct {
++	acquire func(context.Context) (func(), error)
++
++	mu       sync.Mutex
++	release  func()
++	starting int                 // response.create frames without a response yet
++	running  map[string]struct{} // responses created but not finished
++	closed   bool
++}
++
++func codexAPITurnBasedWebSocket(target string) bool {
++	return strings.HasSuffix(target, "/responses")
++}
++
++// begin accounts for a response.create. It acquires the slots unless another
++// response on this connection already holds them.
++func (s *codexAPITurnSlots) begin(ctx context.Context) error {
++	s.mu.Lock()
++	if s.release != nil {
++		s.starting++
++		s.mu.Unlock()
++		return nil
++	}
++	s.mu.Unlock()
++	release, err := s.acquire(ctx)
++	if err != nil {
++		return err
++	}
++	s.mu.Lock()
++	if s.closed {
++		s.mu.Unlock()
++		release()
++		return context.Canceled
++	}
++	s.release = release
++	s.starting++
++	s.mu.Unlock()
++	return nil
++}
++
++// reject undoes begin for a response.create that never reached the upstream.
++func (s *codexAPITurnSlots) reject() {
++	s.mu.Lock()
++	s.starting = max(s.starting-1, 0)
++	s.unlockAndReleaseIdle()
++}
++
++// unlockAndReleaseIdle returns the slots if no response is left. It is called
++// with mu held and unlocks it before the release, which talks to Redis.
++func (s *codexAPITurnSlots) unlockAndReleaseIdle() {
++	var release func()
++	if s.starting == 0 && len(s.running) == 0 {
++		release, s.release = s.release, nil
++	}
++	s.mu.Unlock()
++	if release != nil {
++		release()
++	}
++}
++
++// observe follows the upstream events and releases the slots when the last
++// response ends.
++func (s *codexAPITurnSlots) observe(payload []byte) {
++	event := gjson.GetBytes(payload, "type").String()
++	s.mu.Lock()
++	switch event {
++	case "response.created":
++		s.starting = max(s.starting-1, 0)
++		if s.running == nil {
++			s.running = make(map[string]struct{})
++		}
++		s.running[gjson.GetBytes(payload, "response.id").String()] = struct{}{}
++	case "error":
++		// Before response.created an error refuses the request. Later it is
++		// followed by the terminal event of the response it belongs to.
++		s.starting = max(s.starting-1, 0)
++	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
++		id := gjson.GetBytes(payload, "response.id").String()
++		if _, ok := s.running[id]; ok {
++			delete(s.running, id)
++		} else if s.starting > 0 {
++			s.starting--
++		} else if len(s.running) == 1 {
++			clear(s.running)
++		}
++	default:
++		s.mu.Unlock()
++		return
++	}
++	s.unlockAndReleaseIdle()
++}
++
++func (s *codexAPITurnSlots) close() {
++	s.mu.Lock()
++	s.closed = true
++	release := s.release
++	s.release = nil
++	s.mu.Unlock()
++	if release != nil {
++		release()
++	}
++}
++
++type codexAPIClientFrame struct {
++	kind    coderws.MessageType
++	payload []byte
++	err     error
++}
++
++// codexAPITurnSlotConn keeps reading the client while a turn waits for its
++// slots. That answers pings and notices a client that leaves, whose turn must
++// not be sent. Only the relay's client reader uses ReadFrame and beginTurn.
++type codexAPITurnSlotConn struct {
++	codexAPIWSFrameConn
++	slots *codexAPITurnSlots
++	ahead chan codexAPIClientFrame
++}
++
++func (c *codexAPITurnSlotConn) ReadFrame(ctx context.Context) (coderws.MessageType, []byte, error) {
++	if c.ahead == nil {
++		return c.codexAPIWSFrameConn.ReadFrame(ctx)
++	}
++	frame := <-c.ahead
++	c.ahead = nil
++	return frame.kind, frame.payload, frame.err
++}
++
++// beginTurn reads ahead with ctx, which must outlive the turn: canceling a read
++// closes the connection.
++func (c *codexAPITurnSlotConn) beginTurn(ctx context.Context) error {
++	waitCtx, cancel := context.WithCancel(ctx)
++	defer cancel()
++	ahead := make(chan codexAPIClientFrame, 1)
++	c.ahead = ahead
++	go func() {
++		kind, payload, err := c.codexAPIWSFrameConn.ReadFrame(ctx)
++		if err != nil {
++			cancel()
++		}
++		ahead <- codexAPIClientFrame{kind, payload, err}
++	}()
++	if err := c.slots.begin(waitCtx); err != nil {
++		return err
++	}
++	return waitCtx.Err()
++}
++
++// acquireCodexAPITurnSlots waits for both slots like the other WebSocket turns
++// do. The connection cannot move to another account, so when the wait ends
++// without a slot it is closed with StatusTryAgainLater: the client reconnects
++// with its full input and any account can be selected.
++func (h *OpenAIGatewayHandler) acquireCodexAPITurnSlots(ctx context.Context, c *gin.Context, client *coderws.Conn, key *service.APIKey, subject middleware2.AuthSubject, account *service.Account) (func(), error) {
++	fail := func(slot, busyReason string, err error) error {
++		if ctx.Err() != nil {
++			return ctx.Err()
++		}
++		logger.L().Warn("codex_api.websocket_turn_slot_unavailable", zap.String("slot", slot), zap.Int64("api_key_id", key.ID), zap.Int64("account_id", account.ID), zap.Error(err))
++		var busy *ConcurrencyError
++		if err == nil || errors.As(err, &busy) {
++			_ = client.Close(coderws.StatusTryAgainLater, busyReason)
++		} else {
++			_ = client.Close(coderws.StatusInternalError, "failed to acquire "+slot+" concurrency slot")
++		}
++		return errors.New("codex API " + slot + " concurrency slot unavailable")
++	}
++	userRelease, acquired, err := h.acquireOpenAIWSUserSlot(ctx, subject, key.ID)
++	if err != nil || !acquired {
++		return nil, fail("user", "too many concurrent requests, please retry later", err)
++	}
++	waitContext := c.Copy()
++	waitContext.Request = c.Request.WithContext(ctx)
++	accountRelease, err := h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(waitContext, account.ID, account.Concurrency, openAIWSUserSlotWait, false, nil)
++	if err != nil {
++		userRelease()
++		return nil, fail("account", "account is busy, please retry later", err)
++	}
++	return func() {
++		accountRelease()
++		userRelease()
++	}, nil
++}
+diff --git a/backend/internal/handler/codex_api_websocket_slots_test.go b/backend/internal/handler/codex_api_websocket_slots_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..259bd9dc5adc9c361ec3e59e94366585109b7f9c
+--- /dev/null
++++ b/backend/internal/handler/codex_api_websocket_slots_test.go
+@@ -0,0 +1,385 @@
++package handler
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	coderws "github.com/coder/websocket"
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++// codexAPISlotCache enforces the limits it is given and reports who holds a slot.
++type codexAPISlotCache struct {
++	helperConcurrencyCacheStub
++	users, accounts map[string]bool
++}
++
++func newCodexAPISlotCache() *codexAPISlotCache {
++	return &codexAPISlotCache{helperConcurrencyCacheStub: helperConcurrencyCacheStub{waitAllowed: true}, users: map[string]bool{}, accounts: map[string]bool{}}
++}
++
++func (c *codexAPISlotCache) take(held map[string]bool, limit int, id string) (bool, error) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if len(held) >= limit {
++		return false, nil
++	}
++	held[id] = true
++	return true, nil
++}
++
++func (c *codexAPISlotCache) drop(held map[string]bool, id string) error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	delete(held, id)
++	return nil
++}
++
++func (c *codexAPISlotCache) AcquireUserSlot(_ context.Context, _ int64, limit int, id string) (bool, error) {
++	return c.take(c.users, limit, id)
++}
++
++func (c *codexAPISlotCache) ReleaseUserSlot(_ context.Context, _ int64, id string) error {
++	return c.drop(c.users, id)
++}
++
++func (c *codexAPISlotCache) AcquireAccountSlot(_ context.Context, _ int64, limit int, id string) (bool, error) {
++	return c.take(c.accounts, limit, id)
++}
++
++func (c *codexAPISlotCache) ReleaseAccountSlot(_ context.Context, _ int64, id string) error {
++	return c.drop(c.accounts, id)
++}
++
++func (c *codexAPISlotCache) held() [2]int {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return [2]int{len(c.users), len(c.accounts)}
++}
++
++func requireCodexAPISlots(t *testing.T, cache *codexAPISlotCache, users, accounts int) {
++	t.Helper()
++	require.Eventually(t, func() bool { return cache.held() == [2]int{users, accounts} }, 3*time.Second, 5*time.Millisecond, "held slots")
++}
++
++// newCodexAPISlotServer runs a gateway whose turns start on arrival and finish
++// only when a value is sent to finish. Each arriving turn is reported on turns.
++func newCodexAPISlotServer(t *testing.T, bridge bool, userLimit int) (url string, cache *codexAPISlotCache, turns, finish chan struct{}) {
++	t.Helper()
++	turns, finish = make(chan struct{}, 8), make(chan struct{})
++	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		conn, err := coderws.Accept(w, r, nil)
++		if err != nil {
++			return
++		}
++		defer func() { _ = conn.CloseNow() }()
++		for {
++			if _, _, err := conn.Read(r.Context()); err != nil {
++				return
++			}
++			_ = conn.Write(r.Context(), coderws.MessageText, []byte(`{"type":"response.created","response":{"id":"resp_1"}}`))
++			turns <- struct{}{}
++			<-finish
++			_ = conn.Write(r.Context(), coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_1","output":[]}}`))
++		}
++	}))
++	upstream := codexAPIHandlerUpstream{do: func(*http.Request) (*http.Response, error) {
++		reader, writer := io.Pipe()
++		go func() {
++			_, _ = io.WriteString(writer, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n")
++			turns <- struct{}{}
++			<-finish
++			_, _ = io.WriteString(writer, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":[]}}\n\n")
++			_ = writer.Close()
++		}()
++		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: reader}, nil
++	}}
++	cache = newCodexAPISlotCache()
++	router, _ := newCodexAPISlotFixture(t, native.URL, upstream, cache, userLimit, func(cfg *config.Config) {
++		if bridge {
++			cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = true
++			cfg.Gateway.OpenAIWS.HTTPBridgeThresholdBytes = 1
++		}
++	})
++	server := httptest.NewServer(router)
++	t.Cleanup(func() {
++		close(finish)
++		server.Close()
++		native.Close()
++	})
++	return "ws" + strings.TrimPrefix(server.URL, "http"), cache, turns, finish
++}
++
++const codexAPISlotTurn = `{"type":"response.create","model":"gpt-5.1","input":[]}`
++
++func requireCodexAPISlotEvent(t *testing.T, conn *coderws.Conn, event string) {
++	t.Helper()
++	payload, err := readOpenAIWSUserSlotTestEvent(conn)
++	require.NoError(t, err)
++	require.Equal(t, event, gjson.GetBytes(payload, "type").String(), string(payload))
++}
++
++func TestCodexAPIWebSocketHoldsSlotsOnlyDuringTurns(t *testing.T) {
++	for name, bridge := range map[string]bool{"native": false, "http bridge": true} {
++		// The user limit of 1 makes the second connection wait for the user
++		// slot, 2 for the account slot.
++		for _, userLimit := range []int{1, 2} {
++			t.Run(name+map[int]string{1: " user", 2: " account"}[userLimit], func(t *testing.T) {
++				url, cache, turns, finish := newCodexAPISlotServer(t, bridge, userLimit)
++				first := dialOpenAIWSUserSlotTestClient(t, url+"/v1/responses")
++				requireCodexAPISlots(t, cache, 0, 0)
++				second := dialOpenAIWSUserSlotTestClient(t, url+"/v1/responses")
++				requireCodexAPISlots(t, cache, 0, 0)
++
++				for range 2 {
++					writeOpenAIWSUserSlotTestMessage(t, first, codexAPISlotTurn)
++					requireCodexAPISlotEvent(t, first, "response.created")
++					<-turns
++					require.Equal(t, [2]int{1, 1}, cache.held())
++
++					writeOpenAIWSUserSlotTestMessage(t, second, codexAPISlotTurn)
++					requireCodexAPISlots(t, cache, userLimit, 1)
++					select {
++					case <-turns:
++						t.Fatal("a turn without a slot reached the upstream")
++					case <-time.After(150 * time.Millisecond):
++					}
++
++					finish <- struct{}{}
++					requireCodexAPISlotEvent(t, first, "response.completed")
++					requireCodexAPISlotEvent(t, second, "response.created")
++					<-turns
++					require.Equal(t, [2]int{1, 1}, cache.held())
++					finish <- struct{}{}
++					requireCodexAPISlotEvent(t, second, "response.completed")
++					require.Equal(t, [2]int{0, 0}, cache.held(), "slots must be free before the client sees the end of the turn")
++				}
++			})
++		}
++	}
++}
++
++func TestCodexAPIWebSocketClosesWhenTurnSlotWaitTimesOut(t *testing.T) {
++	previousWait := openAIWSUserSlotWait
++	openAIWSUserSlotWait = 200 * time.Millisecond
++	t.Cleanup(func() { openAIWSUserSlotWait = previousWait })
++	for userLimit, reason := range map[int]string{1: "too many concurrent requests", 2: "account is busy"} {
++		t.Run(reason, func(t *testing.T) {
++			url, cache, turns, finish := newCodexAPISlotServer(t, false, userLimit)
++			first := dialOpenAIWSUserSlotTestClient(t, url+"/v1/responses")
++			requireCodexAPISlots(t, cache, 0, 0)
++			second := dialOpenAIWSUserSlotTestClient(t, url+"/v1/responses")
++			requireCodexAPISlots(t, cache, 0, 0)
++			writeOpenAIWSUserSlotTestMessage(t, first, codexAPISlotTurn)
++			requireCodexAPISlotEvent(t, first, "response.created")
++			<-turns
++			writeOpenAIWSUserSlotTestMessage(t, second, codexAPISlotTurn)
++			_, err := readOpenAIWSUserSlotTestEvent(second)
++			require.Equal(t, coderws.StatusTryAgainLater, coderws.CloseStatus(err), "got %v", err)
++			require.ErrorContains(t, err, reason)
++			require.Empty(t, turns)
++			requireCodexAPISlots(t, cache, 1, 1)
++			finish <- struct{}{}
++			requireCodexAPISlotEvent(t, first, "response.completed")
++		})
++	}
++}
++
++func TestCodexAPIWebSocketReleasesSlotsWithoutTerminalEvent(t *testing.T) {
++	t.Run("client leaves during a turn", func(t *testing.T) {
++		url, cache, turns, _ := newCodexAPISlotServer(t, false, 1)
++		client := dialOpenAIWSUserSlotTestClient(t, url+"/v1/responses")
++		requireCodexAPISlots(t, cache, 0, 0)
++		writeOpenAIWSUserSlotTestMessage(t, client, codexAPISlotTurn)
++		<-turns
++		require.Equal(t, [2]int{1, 1}, cache.held())
++		_ = client.CloseNow()
++		requireCodexAPISlots(t, cache, 0, 0)
++	})
++	t.Run("turn rejected locally", func(t *testing.T) {
++		url, cache, _, _ := newCodexAPISlotServer(t, true, 1)
++		client := dialOpenAIWSUserSlotTestClient(t, url+"/v1/responses")
++		requireCodexAPISlots(t, cache, 0, 0)
++		writeOpenAIWSUserSlotTestMessage(t, client, `{"type":"response.create","model":"gpt-5.1","generate":false,"input":[]}`)
++		requireCodexAPISlotEvent(t, client, "error")
++		require.Equal(t, [2]int{0, 0}, cache.held())
++	})
++}
++
++// startCodexAPISlotContention leaves the only account slot with a running turn
++// of the first connection. The second connection is open and idle.
++func startCodexAPISlotContention(t *testing.T, bridge bool) (first, second *coderws.Conn, cache *codexAPISlotCache, turns, finish chan struct{}) {
++	t.Helper()
++	url, cache, turns, finish := newCodexAPISlotServer(t, bridge, 2)
++	first = dialOpenAIWSUserSlotTestClient(t, url+"/v1/responses")
++	requireCodexAPISlots(t, cache, 0, 0)
++	second = dialOpenAIWSUserSlotTestClient(t, url+"/v1/responses")
++	requireCodexAPISlots(t, cache, 0, 0)
++	writeOpenAIWSUserSlotTestMessage(t, first, codexAPISlotTurn)
++	requireCodexAPISlotEvent(t, first, "response.created")
++	<-turns
++	return first, second, cache, turns, finish
++}
++
++func TestCodexAPIWebSocketSlotWaitIsNotIdleTime(t *testing.T) {
++	previous := codexAPIWebSocketIdleTimeout
++	// Longer than the wait below including the slot polling interval, shorter than
++	// the time since the second connection opened.
++	codexAPIWebSocketIdleTimeout = 4 * time.Second
++	t.Cleanup(func() { codexAPIWebSocketIdleTimeout = previous })
++	first, second, _, turns, finish := startCodexAPISlotContention(t, false)
++	time.Sleep(3 * time.Second)
++	// Keeps the first connection active; the provider ignores it until later.
++	writeOpenAIWSUserSlotTestMessage(t, first, `{"type":"response.cancel"}`)
++	writeOpenAIWSUserSlotTestMessage(t, second, codexAPISlotTurn)
++	time.Sleep(1500 * time.Millisecond)
++	finish <- struct{}{}
++	requireCodexAPISlotEvent(t, first, "response.completed")
++	requireCodexAPISlotEvent(t, second, "response.created")
++	<-turns
++}
++
++func TestCodexAPIWebSocketDropsTurnOfDepartedClient(t *testing.T) {
++	first, second, cache, turns, finish := startCodexAPISlotContention(t, false)
++	writeOpenAIWSUserSlotTestMessage(t, second, codexAPISlotTurn)
++	requireCodexAPISlots(t, cache, 2, 1)
++	_ = second.CloseNow()
++	requireCodexAPISlots(t, cache, 1, 1)
++	finish <- struct{}{}
++	requireCodexAPISlotEvent(t, first, "response.completed")
++	select {
++	case <-turns:
++		t.Fatal("the turn of a departed client reached the upstream")
++	case <-time.After(300 * time.Millisecond):
++	}
++	require.Equal(t, [2]int{0, 0}, cache.held())
++}
++
++func TestCodexAPIWebSocketAnswersClientWhileTurnWaits(t *testing.T) {
++	first, second, cache, turns, finish := startCodexAPISlotContention(t, false)
++	writeOpenAIWSUserSlotTestMessage(t, second, codexAPISlotTurn)
++	requireCodexAPISlots(t, cache, 2, 1)
++	ponged := make(chan error, 1)
++	go func() {
++		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++		defer cancel()
++		ponged <- second.Ping(ctx)
++	}()
++	// The client reads the pong while it waits for its first event.
++	created := make(chan []byte, 1)
++	go func() {
++		event, _ := readOpenAIWSUserSlotTestEvent(second)
++		created <- event
++	}()
++	require.NoError(t, <-ponged)
++	// A frame sent during the wait follows the turn instead of being lost.
++	writeOpenAIWSUserSlotTestMessage(t, second, codexAPISlotTurn)
++	finish <- struct{}{}
++	requireCodexAPISlotEvent(t, first, "response.completed")
++	require.Equal(t, "response.created", gjson.GetBytes(<-created, "type").String())
++	<-turns
++	finish <- struct{}{}
++	requireCodexAPISlotEvent(t, second, "response.completed")
++	requireCodexAPISlotEvent(t, second, "response.created")
++	<-turns
++}
++
++func TestCodexAPIWebSocketRefusedEventKeepsStartingTurn(t *testing.T) {
++	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		conn, err := coderws.Accept(w, r, nil)
++		if err != nil {
++			return
++		}
++		_, _, _ = conn.Read(r.Context())
++		_ = conn.CloseNow()
++	}))
++	defer native.Close()
++	started, respond := make(chan struct{}), make(chan struct{})
++	upstream := codexAPIHandlerUpstream{do: func(*http.Request) (*http.Response, error) {
++		close(started)
++		<-respond
++		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":[]}}\n\n"))}, nil
++	}}
++	cache := newCodexAPISlotCache()
++	router, _ := newCodexAPISlotFixture(t, native.URL, upstream, cache, 1, func(cfg *config.Config) {
++		cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = true
++		cfg.Gateway.OpenAIWS.HTTPBridgeThresholdBytes = 1
++	})
++	server := httptest.NewServer(router)
++	defer server.Close()
++	client := dialOpenAIWSUserSlotTestClient(t, "ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses")
++	requireCodexAPISlots(t, cache, 0, 0)
++	writeOpenAIWSUserSlotTestMessage(t, client, codexAPISlotTurn)
++	<-started
++	writeOpenAIWSUserSlotTestMessage(t, client, `{"type":"session.update"}`)
++	requireCodexAPISlotEvent(t, client, "error")
++	require.Equal(t, [2]int{1, 1}, cache.held())
++	close(respond)
++	requireCodexAPISlotEvent(t, client, "response.completed")
++	require.Equal(t, [2]int{0, 0}, cache.held())
++}
++
++func TestCodexAPINonResponsesWebSocketKeepsSlots(t *testing.T) {
++	url, cache, turns, finish := newCodexAPISlotServer(t, false, 1)
++	client := dialOpenAIWSUserSlotTestClient(t, url+"/backend-api/codex/guardian")
++	require.Equal(t, [2]int{1, 1}, cache.held())
++	writeOpenAIWSUserSlotTestMessage(t, client, codexAPISlotTurn)
++	requireCodexAPISlotEvent(t, client, "response.created")
++	<-turns
++	finish <- struct{}{}
++	requireCodexAPISlotEvent(t, client, "response.completed")
++	require.Equal(t, [2]int{1, 1}, cache.held())
++	_ = client.CloseNow()
++	requireCodexAPISlots(t, cache, 0, 0)
++}
++
++func TestCodexAPITurnSlotsFollowOverlappingResponses(t *testing.T) {
++	held, acquired := 0, 0
++	slots := &codexAPITurnSlots{acquire: func(context.Context) (func(), error) {
++		held++
++		acquired++
++		return func() { held-- }, nil
++	}}
++	step := func(want int, event string) {
++		t.Helper()
++		switch event {
++		case "create":
++			require.NoError(t, slots.begin(t.Context()))
++		case "reject":
++			slots.reject()
++		default:
++			slots.observe([]byte(event))
++		}
++		require.Equal(t, want, held, event)
++	}
++	step(0, `{"type":"error"}`)
++	step(1, "create")
++	step(1, `{"type":"response.created","response":{"id":"a"}}`)
++	step(1, "create")
++	step(1, `{"type":"response.created","response":{"id":"b"}}`)
++	step(1, `{"type":"error","response_id":"a"}`)
++	step(1, `{"type":"response.failed","response":{"id":"a"}}`)
++	step(1, `{"type":"response.output_text.delta","delta":"x"}`)
++	step(1, "create")
++	step(1, "reject")
++	step(0, `{"type":"response.completed","response":{"id":"b"}}`)
++	step(0, `{"type":"response.completed","response":{"id":"b"}}`)
++	step(1, "create")
++	step(0, `{"type":"response.failed","response":{"id":"c"}}`)
++	step(1, "create")
++	step(0, `{"type":"error","error":{"code":"previous_response_not_found"}}`)
++	require.Equal(t, 3, acquired)
++
++	step(1, "create")
++	slots.close()
++	require.Zero(t, held)
++	require.ErrorIs(t, slots.begin(t.Context()), context.Canceled)
++	require.Zero(t, held, "slots acquired after the connection ended must be returned")
++}
+diff --git a/backend/internal/server/routes/codex_api_gateway_test.go b/backend/internal/server/routes/codex_api_gateway_test.go
+index 4405e88eee5c5cbd58471fb5cc4dfb04f99d4662..f7ef38b3a343d0df943c9cf70ba77a64a26702d0 100644
+--- a/backend/internal/server/routes/codex_api_gateway_test.go
++++ b/backend/internal/server/routes/codex_api_gateway_test.go
+@@ -293,7 +293,2 @@ func TestCodexAPIRoutesWebSocketRelay(t *testing.T) {
+ 	require.Equal(t, "/backend-api/codex/responses?future=a%20b|Bearer upstream", <-seen)
+-	blocked := httptest.NewRecorder()
+-	request := httptest.NewRequest("GET", "/v1/models", nil)
+-	request.Header.Set("Authorization", "Bearer local")
+-	router.ServeHTTP(blocked, request)
+-	require.Equal(t, http.StatusServiceUnavailable, blocked.Code)
+ 	for _, kind := range []coderws.MessageType{coderws.MessageText, coderws.MessageBinary} {
+@@ -305,2 +300,10 @@ func TestCodexAPIRoutesWebSocketRelay(t *testing.T) {
+ 		require.Equal(t, payload, got)
++		if kind == coderws.MessageText {
++			// The turn has no terminal event yet, so it still holds the account.
++			blocked := httptest.NewRecorder()
++			request := httptest.NewRequest("GET", "/v1/models", nil)
++			request.Header.Set("Authorization", "Bearer local")
++			router.ServeHTTP(blocked, request)
++			require.Equal(t, http.StatusServiceUnavailable, blocked.Code)
++		}
+ 	}
+diff --git a/backend/internal/service/openai_ws_v2/passthrough_relay.go b/backend/internal/service/openai_ws_v2/passthrough_relay.go
+index 1bcf7c8d34571aa5c8a5ed8aa294a1b7990d087a..b0a4cb4e517f088b1180efd908dde33f6857dd6b 100644
+--- a/backend/internal/service/openai_ws_v2/passthrough_relay.go
++++ b/backend/internal/service/openai_ws_v2/passthrough_relay.go
+@@ -96,3 +96,8 @@ type RelayOptions struct {
+ 	ReadClientFrame                 func(ctx context.Context, clientConn FrameConn) (coderws.MessageType, []byte, error)
+-	OnTrace                         func(event RelayTraceEvent)
++	// BeforeTurnWrite runs for each response.create the client sends, before the
++	// upstream connection sees it. It may block; an error ends the relay.
++	BeforeTurnWrite func(ctx context.Context) error
++	// OnTurnRejected runs when a FrameWritePreparer refuses that response.create.
++	OnTurnRejected func()
++	OnTrace        func(event RelayTraceEvent)
+ 	// IsFirstTokenEvent decides which upstream event marks the first token.
+@@ -221,2 +226,8 @@ func Relay(
+ 	writeClientFrameUpstream := func(msgType coderws.MessageType, payload []byte) error {
++		isResponseCreate := isClientResponseCreateFrame(msgType, payload)
++		if isResponseCreate && options.BeforeTurnWrite != nil {
++			if err := options.BeforeTurnWrite(relayCtx); err != nil {
++				return err
++			}
++		}
+ 		acceptedAt := time.Time{}
+@@ -232,2 +243,5 @@ func Relay(
+ 			if len(rejection) > 0 {
++				if isResponseCreate && options.OnTurnRejected != nil {
++					options.OnTurnRejected()
++				}
+ 				return writeClient(coderws.MessageText, rejection)
+@@ -236,3 +250,2 @@ func Relay(
+ 		}
+-		isResponseCreate := isClientResponseCreateFrame(msgType, payload)
+ 		if isResponseCreate {
