@@ -234,8 +234,10 @@ func newCodexAPISlotFixture(t *testing.T, baseURL string, upstream service.HTTPU
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
 	gateway := service.NewOpenAIGatewayService(repo, usage, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
-	h := &OpenAIGatewayHandler{cfg: cfg, gatewayService: gateway, billingCacheService: billing, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(slots), SSEPingFormatComment, 0)}
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := &OpenAIGatewayHandler{cfg: cfg, gatewayService: gateway, billingCacheService: billing, opsService: ops, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(slots), SSEPingFormatComment, 0)}
 	router := gin.New()
+	router.Use(OpsErrorLoggerMiddleware(ops))
 	for _, path := range []string{"/v1/responses", "/codex/responses", "/backend-api/codex/responses", "/v1/responses/compact", "/v1/images/generations", "/backend-api/codex/guardian"} {
 		router.Any(path, func(c *gin.Context) {
 			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 1, GroupID: &group.ID, Group: group, User: &service.User{ID: 1}})
@@ -736,7 +738,7 @@ func TestCodexAPIAllowanceErrorWithoutServingAccount(t *testing.T) {
 }
 
 func TestCodexAPIOtherOutcomesStayOnFirstAccount(t *testing.T) {
-	long := `{"error":{"type":"usage_limit_reached","message":"` + strings.Repeat("x", codexAPIAllowanceErrorLimit) + `"}}`
+	long := `{"error":{"type":"usage_limit_reached","message":"` + strings.Repeat("x", codexAPIErrorBodyLimit) + `"}}`
 	for _, test := range []struct {
 		name  string
 		body  string
