@@ -19,6 +19,7 @@ import (
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
 )
 
@@ -57,8 +58,12 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
 	if err != nil {
 		if response != nil && response.Body != nil {
 			defer func() { _ = response.Body.Close() }()
+			if response.StatusCode >= http.StatusBadRequest {
+				service.AppendCodexAPIUpstreamError(c, account, response.StatusCode, readCodexAPIErrorBody(ctx, response), "")
+			}
 			_ = relayCodexAPIResponse(c, response)
 		} else if ctx.Err() == nil {
+			service.AppendCodexAPIUpstreamError(c, account, 0, nil, err.Error())
 			h.errorResponse(c, http.StatusBadGateway, "api_error", "Codex API WebSocket connection failed")
 		}
 		return
@@ -114,6 +119,42 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
 	var completedTurn openaiwsv2.RelayTurnResult
 	transport := h.gatewayService.CodexAPIWebSocketTransport(ctx, codexAPIWSFrameConn{upstream}, account, c.Request, target)
 	defer func() { _ = transport.Close() }()
+	refusals, _ := transport.(interface{ HTTPRefusal() (int, []byte) })
+	// A bare error is often repeated by the response.failed of the same turn.
+	bareError := ""
+	recordFailure := func(payload []byte) {
+		event := gjson.GetBytes(payload, "type").String()
+		if event == "response.created" {
+			bareError = ""
+		}
+		if event != "error" && event != "response.failed" {
+			return
+		}
+		failure, ok := parseCodexAPIFailure(payload)
+		if !ok {
+			return
+		}
+		repeated := event == "response.failed" && failure.Message == bareError
+		bareError = ""
+		if repeated {
+			return
+		}
+		if event == "error" {
+			bareError = failure.Message
+		}
+		status := 0
+		if refusals != nil {
+			if refusedStatus, refusedBody := refusals.HTTPRefusal(); refusedStatus > 0 {
+				status = refusedStatus
+				// The upstream's own body still has its error code.
+				if gjson.GetBytes(refusedBody, "error").IsObject() {
+					payload, _ = sjson.SetBytes(refusedBody, "type", "error")
+				}
+			}
+		}
+		model := gjson.GetBytes(payload, "response.model").String()
+		h.recordCodexAPIStreamFailure(recordContext, key, account, target, model, status, payload)
+	}
 	_, _ = openaiwsv2.Relay(ctx, clientConn, transport, nil, openaiwsv2.RelayOptions{
 		FirstMessageSent: true,
 		IdleTimeout:      codexAPIWebSocketIdleTimeout,
@@ -179,6 +220,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
 			if turnSlots != nil {
 				turnSlots.observe(payload)
 			}
+			recordFailure(payload)
 			switch gjson.GetBytes(payload, "type").String() {
 			case "response.completed", "response.done", "response.incomplete":
 			default:
