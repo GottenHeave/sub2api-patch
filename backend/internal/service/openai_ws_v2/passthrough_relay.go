@@ -94,7 +94,12 @@ type RelayOptions struct {
 	AfterClientWrite                func(msgType coderws.MessageType, payload []byte, writeErr error)
 	BeforeRelayCancel               func(exit RelayExit)
 	ReadClientFrame                 func(ctx context.Context, clientConn FrameConn) (coderws.MessageType, []byte, error)
-	OnTrace                         func(event RelayTraceEvent)
+	// BeforeTurnWrite runs for each response.create the client sends, before the
+	// upstream connection sees it. It may block; an error ends the relay.
+	BeforeTurnWrite func(ctx context.Context) error
+	// OnTurnRejected runs when a FrameWritePreparer refuses that response.create.
+	OnTurnRejected func()
+	OnTrace        func(event RelayTraceEvent)
 	// IsFirstTokenEvent decides which upstream event marks the first token.
 	// Nil keeps the built-in delta-based rule.
 	IsFirstTokenEvent func(eventType string, message []byte) bool
@@ -219,6 +224,12 @@ func Relay(
 	}
 	var writeClient func(coderws.MessageType, []byte) error
 	writeClientFrameUpstream := func(msgType coderws.MessageType, payload []byte) error {
+		isResponseCreate := isClientResponseCreateFrame(msgType, payload)
+		if isResponseCreate && options.BeforeTurnWrite != nil {
+			if err := options.BeforeTurnWrite(relayCtx); err != nil {
+				return err
+			}
+		}
 		acceptedAt := time.Time{}
 		write := func() error { return writeUpstream(msgType, payload) }
 		if preparer, ok := upstreamConn.(FrameWritePreparer); ok {
@@ -230,11 +241,13 @@ func Relay(
 				return err
 			}
 			if len(rejection) > 0 {
+				if isResponseCreate && options.OnTurnRejected != nil {
+					options.OnTurnRejected()
+				}
 				return writeClient(coderws.MessageText, rejection)
 			}
 			write = prepared
 		}
-		isResponseCreate := isClientResponseCreateFrame(msgType, payload)
 		if isResponseCreate {
 			state.setRequestModel(strings.TrimSpace(gjson.GetBytes(payload, "model").String()))
 			turnStartedAt := time.Time{}

@@ -22,6 +22,8 @@ import (
 	"go.uber.org/zap"
 )
 
+var codexAPIWebSocketIdleTimeout = 5 * time.Minute
+
 type codexAPIWSFrameConn struct {
 	conn *coderws.Conn
 }
@@ -36,7 +38,7 @@ func (c codexAPIWSFrameConn) WriteFrame(ctx context.Context, kind coderws.Messag
 
 func (c codexAPIWSFrameConn) Close() error { return c.conn.CloseNow() }
 
-func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *service.APIKey, subject middleware2.AuthSubject, account *service.Account, target string, start time.Time) {
+func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *service.APIKey, subject middleware2.AuthSubject, account *service.Account, target string, start time.Time, releaseSlots func()) {
 	ctx := c.Request.Context()
 	maxIngress := 0
 	if h.cfg != nil {
@@ -93,13 +95,30 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
 			imageRelease()
 		}
 	}()
+	clientConn := openaiwsv2.FrameConn(codexAPIWSFrameConn{client})
+	var turnSlots *codexAPITurnSlots
+	var beforeTurnWrite func(context.Context) error
+	var onTurnRejected func()
+	if codexAPITurnBasedWebSocket(target) {
+		// The handshake slots selected an account with room. From here on each
+		// turn takes its own.
+		releaseSlots()
+		turnSlots = &codexAPITurnSlots{acquire: func(turnCtx context.Context) (func(), error) {
+			return h.acquireCodexAPITurnSlots(turnCtx, readContext, client, key, subject, account)
+		}}
+		defer turnSlots.close()
+		turnConn := &codexAPITurnSlotConn{codexAPIWSFrameConn: codexAPIWSFrameConn{client}, slots: turnSlots}
+		clientConn, beforeTurnWrite, onTurnRejected = turnConn, turnConn.beginTurn, turnSlots.reject
+	}
 	lastBilledID := ""
 	var completedTurn openaiwsv2.RelayTurnResult
 	transport := h.gatewayService.CodexAPIWebSocketTransport(ctx, codexAPIWSFrameConn{upstream}, account, c.Request, target)
 	defer func() { _ = transport.Close() }()
-	_, _ = openaiwsv2.Relay(ctx, codexAPIWSFrameConn{client}, transport, nil, openaiwsv2.RelayOptions{
+	_, _ = openaiwsv2.Relay(ctx, clientConn, transport, nil, openaiwsv2.RelayOptions{
 		FirstMessageSent: true,
-		IdleTimeout:      5 * time.Minute,
+		IdleTimeout:      codexAPIWebSocketIdleTimeout,
+		BeforeTurnWrite:  beforeTurnWrite,
+		OnTurnRejected:   onTurnRejected,
 		ReadClientFrame: func(frameCtx context.Context, conn openaiwsv2.FrameConn) (coderws.MessageType, []byte, error) {
 			kind, payload, err := conn.ReadFrame(frameCtx)
 			if err != nil {
@@ -157,6 +176,9 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
 			completedTurn = turn
 		},
 		BeforeClientWrite: func(_ coderws.MessageType, payload []byte) {
+			if turnSlots != nil {
+				turnSlots.observe(payload)
+			}
 			switch gjson.GetBytes(payload, "type").String() {
 			case "response.completed", "response.done", "response.incomplete":
 			default:
