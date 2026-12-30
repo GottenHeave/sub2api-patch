@@ -215,6 +215,12 @@ func TestCodexAPISubscriptionEndpoints(t *testing.T) {
 
 func newCodexAPITimingFixture(t *testing.T, baseURL string, upstream service.HTTPUpstream, configure ...func(*config.Config)) (*gin.Engine, <-chan *service.UsageLog) {
 	t.Helper()
+	return newCodexAPISlotFixture(t, baseURL, upstream, newCodexAPISlotCache(), 1, configure...)
+}
+
+// The account always has a concurrency limit of 1.
+func newCodexAPISlotFixture(t *testing.T, baseURL string, upstream service.HTTPUpstream, slots service.ConcurrencyCache, userLimit int, configure ...func(*config.Config)) (*gin.Engine, <-chan *service.UsageLog) {
+	t.Helper()
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Default.RateMultiplier = 1
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
@@ -228,13 +234,12 @@ func newCodexAPITimingFixture(t *testing.T, baseURL string, upstream service.HTT
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
 	gateway := service.NewOpenAIGatewayService(repo, usage, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
-	slots := &helperConcurrencyCacheStub{userSeq: []bool{true}, accountSeq: []bool{true}}
 	h := &OpenAIGatewayHandler{cfg: cfg, gatewayService: gateway, billingCacheService: billing, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(slots), SSEPingFormatComment, 0)}
 	router := gin.New()
-	for _, path := range []string{"/v1/responses", "/codex/responses", "/backend-api/codex/responses", "/v1/responses/compact", "/v1/images/generations"} {
+	for _, path := range []string{"/v1/responses", "/codex/responses", "/backend-api/codex/responses", "/v1/responses/compact", "/v1/images/generations", "/backend-api/codex/guardian"} {
 		router.Any(path, func(c *gin.Context) {
 			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 1, GroupID: &group.ID, Group: group, User: &service.User{ID: 1}})
-			c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 1, Concurrency: 1})
+			c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 1, Concurrency: userLimit})
 		}, h.CodexAPIDispatch)
 	}
 	return router, usage.created
