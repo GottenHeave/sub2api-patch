@@ -33,7 +33,7 @@ func (r *codexAPIGroupRepository) GetByID(context.Context, int64) (*Group, error
 }
 
 func TestCodexAPIGroupPreflightIncludesDisabledMembers(t *testing.T) {
-	accounts := &codexAPIGroupMembersRepository{members: []Account{{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusDisabled}}}
+	accounts := &codexAPIGroupMembersRepository{members: []Account{{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusDisabled}}}
 	groups := &codexAPIGroupRepository{group: &Group{ID: 1, Platform: PlatformOpenAI}}
 	err := validateCodexAPIAccountGroups(context.Background(), accounts, groups, &Account{Platform: PlatformOpenAI, Type: AccountTypeCodexAPI}, []int64{1})
 	require.Error(t, err)
@@ -66,8 +66,10 @@ func TestCodexAPIGroupIsolation(t *testing.T) {
 	group := &Group{Platform: PlatformOpenAI}
 	codex := Account{Platform: PlatformOpenAI, Type: AccountTypeCodexAPI, Status: "inactive"}
 	require.NoError(t, ValidateCodexAPIGroupMembership(group, []Account{codex}))
-	for _, accountType := range []string{AccountTypeOAuth, AccountTypeAPIKey} {
-		other := Account{Platform: PlatformOpenAI, Type: accountType}
+	backup := Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	require.NoError(t, ValidateCodexAPIGroupMembership(group, []Account{backup, codex}))
+	require.NoError(t, ValidateCodexAPIGroupMembership(group, []Account{codex, backup}))
+	for _, other := range []Account{{Platform: PlatformOpenAI, Type: AccountTypeOAuth}, {Platform: PlatformAnthropic, Type: AccountTypeAPIKey}} {
 		require.Error(t, ValidateCodexAPIGroupMembership(group, []Account{other, codex}))
 		require.Error(t, ValidateCodexAPIGroupMembership(group, []Account{codex, other}))
 	}

@@ -12,6 +12,12 @@ func (a *Account) IsCodexAPI() bool {
 	return a != nil && a.Platform == PlatformOpenAI && a.Type == AccountTypeCodexAPI
 }
 
+// IsCodexAPIBackup reports whether the account may share a group with Codex API
+// accounts. It serves a request only when none of them can.
+func (a *Account) IsCodexAPIBackup() bool {
+	return a != nil && a.Platform == PlatformOpenAI && a.Type == AccountTypeAPIKey
+}
+
 // Grouped creation must roll back the account when membership is rejected.
 func createAccountWithGroups(ctx context.Context, repo AccountRepository, account *Account, ids []int64) error {
 	if len(ids) > 0 {
@@ -63,12 +69,12 @@ func ValidateCodexAPIGroupMembership(group *Group, accounts []Account) error {
 				return infraerrors.BadRequest("CODEX_API_PLATFORM", "codex-api accounts require the OpenAI platform")
 			}
 			hasCodex = true
-		} else {
+		} else if !accounts[i].IsCodexAPIBackup() {
 			hasOther = true
 		}
 	}
 	if hasCodex && (hasOther || group.Platform != PlatformOpenAI || group.RequireOAuthOnly) {
-		return infraerrors.BadRequest("CODEX_API_GROUP_ISOLATION", "codex-api accounts require a dedicated OpenAI group without OAuth-only restrictions")
+		return infraerrors.BadRequest("CODEX_API_GROUP_ISOLATION", "codex-api accounts share a group only with OpenAI API key accounts, in an OpenAI group without OAuth-only restrictions")
 	}
 	return nil
 }
