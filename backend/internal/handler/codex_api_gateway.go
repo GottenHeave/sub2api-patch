@@ -108,6 +108,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 		h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", "User concurrency limit reached")
 		return
 	}
+	userRelease = sync.OnceFunc(userRelease)
 	defer userRelease()
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	if c.Request.Method == http.MethodPost || service.CodexAPIWebSocketRequest(c.Request) {
@@ -216,11 +217,15 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 		if !acquired {
 			continue
 		}
-		// Released early on failover, otherwise when the request ends.
+		// Released early on failover and by an idle WebSocket, otherwise when the
+		// request ends.
 		release = sync.OnceFunc(release)
 		defer release()
 		if service.CodexAPIWebSocketRequest(c.Request) {
-			h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start)
+			h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start, func() {
+				release()
+				userRelease()
+			})
 			return
 		}
 		if firstRefusal != nil {
