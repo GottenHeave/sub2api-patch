@@ -31,7 +31,7 @@ Row 23 was added on 2026-10-19 for connection-local large-request HTTP bridging.
 Row 24 was added on 2026-11-06 for Codex API subscription quota in account usage.
 Row 25 was added on 2026-11-17 as a temporary GPT-6.2 Sol/Astra import.
 Rows 28 and 29 were added on 2026-12-26.
-Rows 30 to 33 were added on 2026-12-30.
+Rows 30 to 34 were added on 2026-12-30.
 
 | Patch | Purpose | Affected scope | Files | Diff |
 | --- | --- | --- | ---: | ---: |
@@ -68,6 +68,7 @@ Rows 30 to 33 were added on 2026-12-30.
 | 31: Codex API WebSocket turn slots | Hold the user and account concurrency slots of a Responses WebSocket only while a turn is generating | Dedicated handlers, turn hooks in the shared WS relay, and tests | 7 | +652 / -15 |
 | 32: Codex API failure attribution | Record upstream HTTP, handshake, stream and WebSocket turn failures in ops logs with the account, upstream status, error code and message; client bytes and billing are unchanged | Dedicated handlers, usage observer, HTTP bridge and tests | 7 | +510 / -60 |
 | 33: Codex API request queue | Wait for a user slot and then for the first usable account with a free slot, with upstream's queue limits, instead of refusing at once; count buffered request bytes once | Dedicated handler, slot polling helper and tests | 6 | +408 / -69 |
+| 34: Codex API backup accounts | Let OpenAI API key accounts join a Codex API group and serve through ordinary routing only when no Codex API account can: none usable, all refused (no allowance, login rejected), unreachable, or the request queue gave up | Group membership rule and ordering, dedicated handlers and tests | 8 | +320 / -46 |
 
 ## Behavior boundaries
 
@@ -158,7 +159,7 @@ Rows 30 to 33 were added on 2026-12-30.
 
 ## Applying selected capabilities
 
-Apply patches in numerical order. The complete series contains all 33 patches.
+Apply patches in numerical order. The complete series contains all 34 patches.
 For separate capabilities:
 
 - STT: 3, 4, 5, 6. Patch 3 supplies cached-token compatibility, not audio pricing.
@@ -202,7 +203,7 @@ For separate capabilities:
 - Patch 26 keeps reset-credit operations out of public inference routes. The
   gateway must permit the restricted usage, credit-list and consume endpoints.
   Refreshing the quota does not redeem a credit.
-  All 33 patches are applied; no automatic duplicate skipping is enabled.
+  All 34 patches are applied; no automatic duplicate skipping is enabled.
 - Patch 28 follows patch 27 and changes only how the dedicated handler reports
   and logs request bodies it rejects.
 - Patch 29 follows patch 28 and changes account selection in the same handler for
@@ -214,6 +215,10 @@ For separate capabilities:
 - Patch 33 follows patch 32. The wait uses `gateway.scheduling.fallback_wait_timeout`
   and `fallback_max_waiting`, sends no heartbeats, and ends in the same 503 as
   before. WebSocket handshakes do not wait.
+- Patch 34 follows patch 33. It also moves a request past a Codex API account
+  whose login is rejected or whose gateway cannot be connected to, with or
+  without a backup. Requests bound to an account never reach a backup, and
+  neither do endpoints ordinary routing does not serve.
 - GPT-6 Sol/Luna and Claude Opus 5.5 support now comes from upstream; the early
   downstream import is no longer needed.
 
