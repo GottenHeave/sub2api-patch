@@ -73,6 +73,11 @@ type codexAPIRouteConcurrency struct {
 	active int
 }
 
+// A request that finds the account busy is refused instead of waiting.
+func (s *codexAPIRouteConcurrency) IncrementAccountWaitCount(context.Context, int64, int) (bool, error) {
+	return false, nil
+}
+
 func (s *codexAPIRouteConcurrency) AcquireAccountSlot(_ context.Context, _ int64, limit int, _ string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
