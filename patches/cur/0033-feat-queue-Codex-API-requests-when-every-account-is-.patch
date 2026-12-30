@@ -1,0 +1,709 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ovler <44089074+Ovler-Young@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 07:38:19 +0000
+Subject: [PATCH 33/33] feat: queue Codex API requests when every account is
+ busy
+
+An HTTP request got 503 as soon as every account of its group had no free
+slot, and 429 as soon as its user had none. It now waits like requests on the
+other gateway routes, with their configured timeouts and queue lengths: first
+for the user slot, then for whichever usable account frees a slot first. A
+request bound to an account waits for that account only. A group without a
+usable account still answers at once, and WebSocket handshakes do not wait.
+
+No heartbeats are sent during the wait. They would commit a success status,
+and Codex repeats a request whose upstream error arrives inside a stream. If no
+account frees a slot in time the answer is the same 503 as before, which Codex
+retries. Waiting does not count as request duration. A client that leaves the
+queue is not forwarded.
+
+An account that refuses a request for lack of allowance now hands it to a busy
+account as well.
+
+Waiting requests keep their bodies. The original bytes now count towards the
+body buffering budget, and an unencoded body is no longer copied.
+---
+ backend/internal/handler/codex_api_gateway.go | 168 +++++++++++----
+ .../handler/codex_api_gateway_errors_test.go  |   2 +-
+ .../handler/codex_api_gateway_queue_test.go   | 196 ++++++++++++++++++
+ .../handler/codex_api_gateway_test.go         |  89 ++++++--
+ backend/internal/handler/gateway_helper.go    |  17 +-
+ .../server/routes/codex_api_gateway_test.go   |   5 +
+ 6 files changed, 408 insertions(+), 69 deletions(-)
+ create mode 100644 backend/internal/handler/codex_api_gateway_queue_test.go
+
+diff --git a/backend/internal/handler/codex_api_gateway.go b/backend/internal/handler/codex_api_gateway.go
+index b05d6910b..ac4b21a65 100644
+--- a/backend/internal/handler/codex_api_gateway.go
++++ b/backend/internal/handler/codex_api_gateway.go
+@@ -7,6 +7,7 @@ import (
+ 	"errors"
+ 	"io"
+ 	"net/http"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -104,21 +105,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 		return
+ 	}
+ 	start := time.Now()
+-	userRelease, acquired, err := h.concurrencyHelper.TryAcquireUserSlot(ctx, subject.UserID, subject.Concurrency)
+-	if err != nil || !acquired {
+-		h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", "User concurrency limit reached")
+-		return
+-	}
+-	userRelease = sync.OnceFunc(userRelease)
+-	defer userRelease()
+-	subscription, _ := middleware2.GetSubscriptionFromContext(c)
+-	if c.Request.Method == http.MethodPost || service.CodexAPIWebSocketRequest(c.Request) {
+-		if err := h.billingCacheService.CheckBillingEligibility(ctx, key.User, key, key.Group, subscription, service.QuotaPlatform(ctx, key)); err != nil {
+-			status, code, message, _ := billingErrorDetails(err)
+-			h.errorResponse(c, status, code, message)
+-			return
+-		}
+-	}
++	var err error
+ 	var raw, body []byte
+ 	var imageRequest bool
+ 	requestModel := c.Query("model")
+@@ -134,10 +121,18 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 			h.errorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", "Unable to read request body")
+ 			return
+ 		}
+-		// Decode only an inspection copy; retain the original wire representation.
+-		inspection := c.Request.Clone(ctx)
+-		inspection.Body = io.NopCloser(bytes.NewReader(raw))
+-		body, err = pkghttputil.ReadRequestBodyWithPrealloc(inspection)
++		// The original wire representation is retained while the request waits and
++		// runs, so it counts towards the buffering budget. Decode only an
++		// inspection copy; an unencoded body needs none.
++		err = pkghttputil.ReserveRequestBodyMemory(ctx, int64(len(raw)))
++		if err == nil {
++			body = raw
++			if encoding := strings.TrimSpace(c.GetHeader("Content-Encoding")); encoding != "" && !strings.EqualFold(encoding, "identity") {
++				inspection := c.Request.Clone(ctx)
++				inspection.Body = io.NopCloser(bytes.NewReader(raw))
++				body, err = pkghttputil.ReadRequestBodyWithPrealloc(inspection)
++			}
++		}
+ 		if err != nil || int64(len(body)) > bodyLimit {
+ 			h.rejectCodexAPIRequestBodyInspection(c, key, target, int64(len(raw)), int64(len(body)), bodyLimit, err)
+ 			return
+@@ -177,6 +172,36 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 			}
+ 		}
+ 	}
++	// No heartbeats are sent while the request waits for its slots. They would
++	// commit a success status, and Codex repeats a request whose upstream error
++	// arrives inside a stream. Waiting does not count as request duration.
++	waitStart := time.Now()
++	webSocket := service.CodexAPIWebSocketRequest(c.Request)
++	var userRelease func()
++	var acquired bool
++	if webSocket {
++		userRelease, acquired, err = h.concurrencyHelper.TryAcquireUserSlot(ctx, subject.UserID, subject.Concurrency)
++		if err != nil || !acquired {
++			h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", "User concurrency limit reached")
++			return
++		}
++	} else {
++		userRelease, acquired = h.acquireResponsesUserSlot(c, subject.UserID, subject.Concurrency, false, new(bool), requestLogger(c, "handler.codex_api"))
++		if !acquired {
++			return
++		}
++	}
++	start = start.Add(time.Since(waitStart))
++	userRelease = sync.OnceFunc(userRelease)
++	defer userRelease()
++	subscription, _ := middleware2.GetSubscriptionFromContext(c)
++	if c.Request.Method == http.MethodPost || webSocket {
++		if err := h.billingCacheService.CheckBillingEligibility(ctx, key.User, key, key.Group, subscription, service.QuotaPlatform(ctx, key)); err != nil {
++			status, code, message, _ := billingErrorDetails(err)
++			h.errorResponse(c, status, code, message)
++			return
++		}
++	}
+ 	pinnedAccount, err := h.gatewayService.CodexAPIResourceAccount(ctx, key, body, service.CodexAPICallID(c.Request))
+ 	if err != nil {
+ 		h.errorResponse(c, http.StatusConflict, "invalid_request_error", "Codex API resource unavailable for this key")
+@@ -196,46 +221,51 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 	// Another account can take over only if the request is not bound to one and
+ 	// its body, if any, was buffered and can be sent again.
+ 	canFailOver := pinnedAccount == 0 && (c.Request.Method == http.MethodPost || c.Request.ContentLength == 0)
+-	var account, failedAccount, firstRefusedAccount *service.Account
+-	var response, firstRefusal *http.Response
+-	var refusalBody, firstRefusalBody []byte
++	var candidates []*service.Account
+ 	for i := range accounts {
+ 		candidate := &accounts[i]
+-		if pinnedAccount != 0 && candidate.ID != pinnedAccount {
+-			continue
++		if (pinnedAccount == 0 || candidate.ID == pinnedAccount) && candidate.IsSchedulable() && !candidate.IsQuotaExceeded() {
++			candidates = append(candidates, candidate)
+ 		}
+-		if !candidate.IsSchedulable() || candidate.IsQuotaExceeded() {
+-			continue
+-		}
+-		release, acquired, err := h.concurrencyHelper.TryAcquireAccountSlot(ctx, candidate.ID, candidate.Concurrency)
++	}
++	var account, firstRefusedAccount *service.Account
++	var response, firstRefusal *http.Response
++	var firstRefusalBody []byte
++	for len(candidates) > 0 {
++		waitStart = time.Now()
++		candidate, release, err := h.acquireCodexAPIAccountSlot(c, key, candidates)
+ 		if err != nil {
+-			if firstRefusal != nil {
+-				break
++			if ctx.Err() != nil {
++				return
+ 			}
+-			h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Account concurrency unavailable")
++			// Not an account that refused the request before.
++			c.Set(opsAccountIDKey, int64(0))
++			message := "Account concurrency unavailable"
++			var busy *ConcurrencyError
++			var queueFull *WaitQueueFullError
++			if errors.As(err, &busy) || errors.As(err, &queueFull) {
++				message = "No available Codex API account"
++			}
++			// Codex retries a 503, unlike a 429.
++			h.errorResponse(c, http.StatusServiceUnavailable, "api_error", message)
+ 			return
+ 		}
+-		if !acquired {
+-			continue
+-		}
++		start = start.Add(time.Since(waitStart))
+ 		// Released early on failover and by an idle WebSocket, otherwise when the
+ 		// request ends.
+ 		release = sync.OnceFunc(release)
+ 		defer release()
+ 		setOpsSelectedAccount(c, candidate.ID, candidate.Platform)
+ 		service.SetOpsUpstreamEndpoint(c, target)
+-		if service.CodexAPIWebSocketRequest(c.Request) {
++		if webSocket {
+ 			h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start, func() {
+ 				release()
+ 				userRelease()
+ 			})
+ 			return
+ 		}
+-		if firstRefusal != nil {
+-			h.enqueueCodexAPIFailoverOpsEntry(c, key, failedAccount.ID, target, requestModel, refusalBody)
+-			if c.Request.Method == http.MethodPost {
+-				c.Request.Body = io.NopCloser(bytes.NewReader(raw))
+-			}
++		if firstRefusal != nil && c.Request.Method == http.MethodPost {
++			c.Request.Body = io.NopCloser(bytes.NewReader(raw))
+ 		}
+ 		response, err = h.gatewayService.RoundTripCodexAPI(ctx, candidate, c.Request, target)
+ 		if err != nil {
+@@ -266,7 +296,10 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 			if ctx.Err() != nil {
+ 				break
+ 			}
+-			failedAccount, refusalBody = candidate, errorBody
++			candidates = slices.DeleteFunc(candidates, func(a *service.Account) bool { return a == candidate })
++			if len(candidates) > 0 {
++				h.enqueueCodexAPIFailoverOpsEntry(c, key, candidate.ID, target, requestModel, errorBody)
++			}
+ 			continue
+ 		}
+ 		account = candidate
+@@ -336,6 +369,59 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 	h.recordCodexAPIUsage(c, key, account, target, body, response.Header, start, relayErr != nil, result)
+ }
+ 
++// acquireCodexAPIAccountSlot takes a slot on the first candidate that has one.
++// When all are busy, an HTTP request waits with the limits of the other gateway
++// routes for whichever slot frees first. A WebSocket handshake does not wait:
++// it holds its slot only until it is connected and each turn then waits.
++func (h *OpenAIGatewayHandler) acquireCodexAPIAccountSlot(c *gin.Context, key *service.APIKey, candidates []*service.Account) (*service.Account, func(), error) {
++	ctx := c.Request.Context()
++	var selected *service.Account
++	acquire := func(ctx context.Context) (*service.AcquireResult, error) {
++		for _, candidate := range candidates {
++			release, acquired, err := h.concurrencyHelper.TryAcquireAccountSlot(ctx, candidate.ID, candidate.Concurrency)
++			if err != nil {
++				return nil, err
++			}
++			if acquired {
++				selected = candidate
++				return &service.AcquireResult{Acquired: true, ReleaseFunc: release}, nil
++			}
++		}
++		return &service.AcquireResult{}, nil
++	}
++	result, err := acquire(ctx)
++	if err != nil {
++		return nil, nil, err
++	}
++	if result.Acquired {
++		return selected, result.ReleaseFunc, nil
++	}
++	if service.CodexAPIWebSocketRequest(c.Request) {
++		return nil, nil, &ConcurrencyError{SlotType: "account"}
++	}
++	// The queue is counted on the account that is first in line.
++	queue, limits := candidates[0].ID, h.cfg.Gateway.Scheduling
++	started := time.Now()
++	canWait, err := h.concurrencyHelper.IncrementAccountWaitCount(ctx, queue, limits.FallbackMaxWaiting)
++	if err != nil {
++		return nil, nil, err
++	}
++	var release func()
++	if canWait {
++		defer h.concurrencyHelper.DecrementAccountWaitCount(ctx, queue)
++		release, err = h.concurrencyHelper.pollSlotWithPingTimeout(c, "account", acquire, limits.FallbackWaitTimeout, false, nil, false)
++	} else {
++		err = &WaitQueueFullError{SlotType: "account"}
++	}
++	fields := []zap.Field{zap.Int64("api_key_id", key.ID), zap.Int64("queue_account_id", queue), zap.Duration("waited", time.Since(started))}
++	if err != nil {
++		requestLogger(c, "handler.codex_api").Warn("codex_api.account_slot_unavailable", append(fields, zap.Error(err))...)
++		return nil, nil, err
++	}
++	requestLogger(c, "handler.codex_api").Info("codex_api.account_slot_waited", append(fields, zap.Int64("account_id", selected.ID))...)
++	return selected, release, nil
++}
++
+ // readCodexAPIErrorBody returns the decoded body of an error response, or nil if
+ // it cannot be inspected. The response can be relayed unchanged in both cases;
+ // after a success its body no longer depends on the upstream connection.
+diff --git a/backend/internal/handler/codex_api_gateway_errors_test.go b/backend/internal/handler/codex_api_gateway_errors_test.go
+index cd2c89898..c6bc601f6 100644
+--- a/backend/internal/handler/codex_api_gateway_errors_test.go
++++ b/backend/internal/handler/codex_api_gateway_errors_test.go
+@@ -132,7 +132,7 @@ func TestCodexAPIStreamFailuresAreRecordedOnce(t *testing.T) {
+ 
+ func TestCodexAPIOwnRefusalsStayUnattributed(t *testing.T) {
+ 	f := newCodexAPIFailoverFixture(1)
+-	f.full[1] = true
++	f.accounts[0].Schedulable = false
+ 
+ 	writer, rows := f.serve(t, newCodexAPIResponsesRequest(`{"model":"gpt-5.1","input":"hello"}`))
+ 
+diff --git a/backend/internal/handler/codex_api_gateway_queue_test.go b/backend/internal/handler/codex_api_gateway_queue_test.go
+new file mode 100644
+index 000000000..c1775acb5
+--- /dev/null
++++ b/backend/internal/handler/codex_api_gateway_queue_test.go
+@@ -0,0 +1,196 @@
++package handler
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
++	"github.com/stretchr/testify/require"
++)
++
++const (
++	codexAPIQueueStream    = `{"model":"gpt-5.1","stream":true}`
++	codexAPIQueueCompleted = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n\n"
++)
++
++func codexAPIQueueReply() codexAPIReply {
++	return codexAPIReply{status: http.StatusOK, header: http.Header{"Content-Type": {"text/event-stream"}, "X-Codex-Turn-State": {"state"}}, body: codexAPIQueueCompleted}
++}
++
++func TestCodexAPIRequestWaitsForFirstFreeAccount(t *testing.T) {
++	f := newCodexAPIFailoverFixture(1, 2)
++	f.waitAllowed = true
++	f.userSeq = []bool{false, false, true}
++	router := f.router(t)
++	synctest.Test(t, func(t *testing.T) {
++		start := time.Now()
++		f.freeAt[1], f.freeAt[2] = start.Add(time.Hour), start.Add(21*time.Second)
++		f.replies[2] = codexAPIQueueReply()
++
++		writer, rows := f.serveOn(t, router, newCodexAPIResponsesRequest(codexAPIQueueStream))
++
++		require.Equal(t, http.StatusOK, writer.Code)
++		require.Equal(t, codexAPIQueueCompleted, writer.Body.String())
++		require.Equal(t, "state", writer.Header().Get("X-Codex-Turn-State"))
++		require.Equal(t, 1, f.waitDecrementCalls, "the user queue")
++		require.Equal(t, []string{"queue 1", "acquire 2", "leave 1", "send 2", "close 2", "release 2"}, f.events)
++		require.Less(t, time.Since(start), 21*time.Second+maxBackoff+time.Millisecond)
++		require.Empty(t, rows)
++		usage := <-f.usage
++		require.EqualValues(t, 2, usage.AccountID)
++		require.Zero(t, *usage.DurationMs, "waiting is not request duration")
++	})
++}
++
++func TestCodexAPIBoundRequestWaitsOnlyForItsAccount(t *testing.T) {
++	f := newCodexAPIFailoverFixture(1, 2)
++	f.resources = codexAPIBoundResourceCache{accountID: 2}
++	router := f.router(t)
++	synctest.Test(t, func(t *testing.T) {
++		f.freeAt[2] = time.Now().Add(5 * time.Second)
++		f.replies[2] = codexAPIQueueReply()
++
++		writer, _ := f.serveOn(t, router, newCodexAPIResponsesRequest(`{"model":"gpt-5.1","stream":true,"previous_response_id":"resp_0"}`))
++
++		require.Equal(t, http.StatusOK, writer.Code)
++		require.Equal(t, []string{"queue 2", "acquire 2", "leave 2", "send 2", "close 2", "release 2"}, f.events)
++	})
++}
++
++func TestCodexAPIRefusedRequestWaitsForBusyAccount(t *testing.T) {
++	f := newCodexAPIFailoverFixture(1, 2)
++	router := f.router(t)
++	synctest.Test(t, func(t *testing.T) {
++		f.freeAt[2] = time.Now().Add(5 * time.Second)
++		f.replies[1] = codexAPIReply{status: http.StatusTooManyRequests, body: codexAPIUsageLimitBody}
++		f.replies[2] = codexAPIQueueReply()
++
++		writer, rows := f.serveOn(t, router, newCodexAPIResponsesRequest(codexAPIQueueStream))
++
++		require.Equal(t, codexAPIQueueCompleted, writer.Body.String())
++		require.Equal(t, []string{
++			"acquire 1", "send 1", "close 1", "release 1",
++			"queue 2", "acquire 2", "leave 2", "send 2", "close 2", "release 2",
++		}, f.events)
++		require.Equal(t, [][]byte{[]byte(codexAPIQueueStream), []byte(codexAPIQueueStream)}, f.sent)
++		require.Len(t, rows, 1)
++		require.EqualValues(t, 1, *rows[0].AccountID)
++	})
++}
++
++func TestCodexAPIQueueRejections(t *testing.T) {
++	for _, test := range []struct {
++		name      string
++		body      string
++		configure func(*codexAPIFailoverFixture)
++		waited    time.Duration
++		events    []string
++	}{
++		{"wait ends", `{"model":"gpt-5.1"}`, func(f *codexAPIFailoverFixture) {}, 30 * time.Second, []string{"queue 1", "leave 1"}},
++		{"queue is full", codexAPIQueueStream, func(f *codexAPIFailoverFixture) { f.queueFull = true }, 0, nil},
++		{"no usable account", codexAPIQueueStream, func(f *codexAPIFailoverFixture) {
++			f.accounts[0].Schedulable = false
++			f.accounts[1].Extra = map[string]any{"quota_limit": 1.0, "quota_used": 1.0}
++		}, 0, nil},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			f := newCodexAPIFailoverFixture(1, 2)
++			router := f.router(t)
++			synctest.Test(t, func(t *testing.T) {
++				start := time.Now()
++				f.freeAt[1], f.freeAt[2] = start.Add(time.Hour), start.Add(time.Hour)
++				test.configure(f)
++
++				writer, rows := f.serveOn(t, router, newCodexAPIResponsesRequest(test.body))
++
++				require.Equal(t, test.waited, time.Since(start))
++				require.Equal(t, http.StatusServiceUnavailable, writer.Code)
++				require.Contains(t, writer.Body.String(), "No available Codex API account")
++				require.Equal(t, test.events, f.events)
++				require.Len(t, rows, 1)
++			})
++		})
++	}
++}
++
++// Codex stops at an HTTP error like this one, but repeats a request whose error
++// arrives inside a stream, so waiting must not commit the response.
++func TestCodexAPIWaitingKeepsUpstreamErrorStatus(t *testing.T) {
++	f := newCodexAPIFailoverFixture(1)
++	router := f.router(t)
++	synctest.Test(t, func(t *testing.T) {
++		f.freeAt[1] = time.Now().Add(25 * time.Second)
++		f.replies[1] = codexAPIReply{status: http.StatusTooManyRequests, header: http.Header{"X-Codex-Primary-Used-Percent": {"100"}}, body: codexAPIUsageLimitBody}
++
++		writer, rows := f.serveOn(t, router, newCodexAPIResponsesRequest(codexAPIQueueStream))
++
++		require.Equal(t, http.StatusTooManyRequests, writer.Code)
++		require.Equal(t, codexAPIUsageLimitBody, writer.Body.String())
++		require.Equal(t, "100", writer.Header().Get("X-Codex-Primary-Used-Percent"))
++		require.Len(t, rows, 1)
++		require.EqualValues(t, 1, *rows[0].AccountID)
++	})
++}
++
++// A waiting request keeps its body, so each body is charged to the budget once.
++func TestCodexAPIUnencodedBodyIsBufferedOnce(t *testing.T) {
++	f := newCodexAPIFailoverFixture(1)
++	f.replies[1] = codexAPIQueueReply()
++	ctx, release := pkghttputil.WithRequestBodyMemoryBudget(context.Background(), pkghttputil.NewBodyMemoryBudget(int64(len(codexAPIQueueStream))))
++	defer release()
++
++	writer, _ := f.serve(t, newCodexAPIResponsesRequest(codexAPIQueueStream).WithContext(ctx))
++
++	require.Equal(t, http.StatusOK, writer.Code, writer.Body.String())
++	require.ErrorIs(t, pkghttputil.ReserveRequestBodyMemory(ctx, 1), pkghttputil.ErrRequestBodyMemoryBudget)
++}
++
++func TestCodexAPIClientLeavingTheQueueIsNotForwarded(t *testing.T) {
++	arrived, finish := make(chan struct{}, 4), make(chan struct{})
++	upstream := codexAPIHandlerUpstream{do: func(r *http.Request) (*http.Response, error) {
++		arrived <- struct{}{}
++		<-finish
++		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(codexAPIQueueCompleted))}, nil
++	}}
++	cache := newCodexAPISlotCache()
++	router, _ := newCodexAPISlotFixture(t, "https://codex.example", upstream, cache, 2, func(cfg *config.Config) {
++		cfg.Gateway.Scheduling.FallbackWaitTimeout = 30 * time.Second
++		cfg.Gateway.Scheduling.FallbackMaxWaiting = 100
++	})
++	server := httptest.NewServer(router)
++	defer server.Close()
++	post := func(ctx context.Context) error {
++		request, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/responses", strings.NewReader(codexAPIQueueStream))
++		if err != nil {
++			return err
++		}
++		response, err := server.Client().Do(request)
++		if err != nil {
++			return err
++		}
++		defer func() { _ = response.Body.Close() }()
++		_, err = io.ReadAll(response.Body)
++		return err
++	}
++	first := make(chan error, 1)
++	go func() { first <- post(context.Background()) }()
++	<-arrived
++	ctx, leave := context.WithCancel(context.Background())
++	second := make(chan error, 1)
++	go func() { second <- post(ctx) }()
++	requireCodexAPISlots(t, cache, 2, 1)
++	leave()
++	require.ErrorIs(t, <-second, context.Canceled)
++	requireCodexAPISlots(t, cache, 1, 1)
++	close(finish)
++	require.NoError(t, <-first)
++	requireCodexAPISlots(t, cache, 0, 0)
++	require.Empty(t, arrived, "the request of a client that left was sent upstream")
++}
+diff --git a/backend/internal/handler/codex_api_gateway_test.go b/backend/internal/handler/codex_api_gateway_test.go
+index aad1a7841..6c1dcbd08 100644
+--- a/backend/internal/handler/codex_api_gateway_test.go
++++ b/backend/internal/handler/codex_api_gateway_test.go
+@@ -495,6 +495,10 @@ type codexAPIBoundResourceCache struct {
+ 	accountID int64
+ }
+ 
++func (c codexAPIBoundResourceCache) SetSessionAccountID(context.Context, int64, string, int64, time.Duration) error {
++	return nil
++}
++
+ func (c codexAPIBoundResourceCache) GetSessionAccountID(context.Context, int64, string) (int64, error) {
+ 	return c.accountID, nil
+ }
+@@ -506,6 +510,9 @@ type codexAPIFailoverFixture struct {
+ 	helperConcurrencyCacheStub
+ 	events    []string
+ 	full      map[int64]bool
++	freeAt    map[int64]time.Time // when a full account gets room again
++	queueFull bool
++	waiting   int
+ 	broken    map[int64]bool
+ 	replies   map[int64]codexAPIReply
+ 	sent      [][]byte
+@@ -521,6 +528,7 @@ func newCodexAPIFailoverFixture(accountIDs ...int64) *codexAPIFailoverFixture {
+ 	f := &codexAPIFailoverFixture{
+ 		helperConcurrencyCacheStub: helperConcurrencyCacheStub{userSeq: []bool{true}},
+ 		full:                       map[int64]bool{},
++		freeAt:                     map[int64]time.Time{},
+ 		broken:                     map[int64]bool{},
+ 		replies:                    map[int64]codexAPIReply{},
+ 		usage:                      make(chan *service.UsageLog, 4),
+@@ -539,14 +547,34 @@ func (f *codexAPIFailoverFixture) AcquireAccountSlot(_ context.Context, accountI
+ 	if f.broken[accountID] {
+ 		return false, errors.New("slot store unavailable")
+ 	}
++	if freeAt, ok := f.freeAt[accountID]; ok && time.Now().Before(freeAt) {
++		return false, nil
++	}
+ 	if f.full[accountID] {
+-		f.record("full", accountID)
++		if f.waiting == 0 {
++			f.record("full", accountID)
++		}
+ 		return false, nil
+ 	}
+ 	f.record("acquire", accountID)
+ 	return true, nil
+ }
+ 
++func (f *codexAPIFailoverFixture) IncrementAccountWaitCount(_ context.Context, accountID int64, _ int) (bool, error) {
++	if f.queueFull {
++		return false, nil
++	}
++	f.waiting++
++	f.record("queue", accountID)
++	return true, nil
++}
++
++func (f *codexAPIFailoverFixture) DecrementAccountWaitCount(_ context.Context, accountID int64) error {
++	f.waiting--
++	f.record("leave", accountID)
++	return nil
++}
++
+ func (f *codexAPIFailoverFixture) ReleaseAccountSlot(_ context.Context, accountID int64, _ string) error {
+ 	f.record("release", accountID)
+ 	return nil
+@@ -592,10 +620,19 @@ func (u codexAPIFailoverUpstream) Do(r *http.Request, _ string, accountID int64,
+ // serve runs one request through the error logger and the gateway handler and
+ // returns the response with the error rows that were queued.
+ func (f *codexAPIFailoverFixture) serve(t *testing.T, request *http.Request) (*httptest.ResponseRecorder, []*service.OpsInsertErrorLogInput) {
++	t.Helper()
++	return f.serveOn(t, f.router(t), request)
++}
++
++// router is built outside a synctest bubble, since the gateway starts
++// goroutines that never end.
++func (f *codexAPIFailoverFixture) router(t *testing.T) *gin.Engine {
+ 	t.Helper()
+ 	setupOpsErrorLogTestQueue(t, 8)
+ 	cfg := &config.Config{RunMode: config.RunModeSimple}
+ 	cfg.Default.RateMultiplier = 1
++	cfg.Gateway.Scheduling.FallbackWaitTimeout = 30 * time.Second
++	cfg.Gateway.Scheduling.FallbackMaxWaiting = 100
+ 	group := &service.Group{ID: 7, Platform: service.PlatformOpenAI, RateMultiplier: 1}
+ 	repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{group.ID: f.accounts}}
+ 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+@@ -605,10 +642,17 @@ func (f *codexAPIFailoverFixture) serve(t *testing.T, request *http.Request) (*h
+ 	h := &OpenAIGatewayHandler{cfg: cfg, gatewayService: gateway, billingCacheService: billing, opsService: ops, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(f), SSEPingFormatComment, 0)}
+ 	router := gin.New()
+ 	router.Use(OpsErrorLoggerMiddleware(ops))
+-	router.Any("/v1/*path", func(c *gin.Context) {
+-		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 1, GroupID: &group.ID, Group: group, User: &service.User{ID: 1}})
+-		c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 1, Concurrency: 1})
+-	}, h.CodexAPIDispatch)
++	for _, path := range []string{"/v1/responses", "/v1/alpha/search"} {
++		router.Any(path, func(c *gin.Context) {
++			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 1, GroupID: &group.ID, Group: group, User: &service.User{ID: 1}})
++			c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 1, Concurrency: 1})
++		}, h.CodexAPIDispatch)
++	}
++	return router
++}
++
++func (f *codexAPIFailoverFixture) serveOn(t *testing.T, router *gin.Engine, request *http.Request) (*httptest.ResponseRecorder, []*service.OpsInsertErrorLogInput) {
++	t.Helper()
+ 	writer := httptest.NewRecorder()
+ 	router.ServeHTTP(writer, request)
+ 
+@@ -707,12 +751,12 @@ func TestCodexAPIAllowanceErrorWithoutServingAccount(t *testing.T) {
+ 		{"every account refuses", func(f *codexAPIFailoverFixture) {
+ 			f.replies[2], f.replies[3] = second, second
+ 		}, first, []string{"acquire 2", "send 2", "close 2", "release 2", "acquire 3", "send 3", "close 3", "release 3"}, 2},
+-		{"remaining accounts are full", func(f *codexAPIFailoverFixture) {
++		{"remaining accounts stay full", func(f *codexAPIFailoverFixture) {
+ 			f.full[2], f.full[3] = true, true
+-		}, first, []string{"full 2", "full 3"}, 0},
++		}, codexAPIReply{status: http.StatusServiceUnavailable, header: http.Header{"Content-Type": {"application/json; charset=utf-8"}}, body: `{"error":{"message":"No available Codex API account","type":"api_error"}}`}, []string{"full 2", "full 3", "queue 2", "leave 2"}, 1},
+ 		{"place lookup fails", func(f *codexAPIFailoverFixture) {
+ 			f.broken[2] = true
+-		}, first, nil, 0},
++		}, codexAPIReply{status: http.StatusServiceUnavailable, header: http.Header{"Content-Type": {"application/json; charset=utf-8"}}, body: `{"error":{"message":"Account concurrency unavailable","type":"api_error"}}`}, nil, 1},
+ 		{"next account answers another error", func(f *codexAPIFailoverFixture) {
+ 			f.replies[2] = codexAPIReply{status: http.StatusBadRequest, body: `{"error":{"type":"invalid_request_error"}}`}
+ 		}, codexAPIReply{status: http.StatusBadRequest, body: `{"error":{"type":"invalid_request_error"}}`}, []string{"acquire 2", "send 2", "close 2", "release 2"}, 1},
+@@ -721,18 +765,23 @@ func TestCodexAPIAllowanceErrorWithoutServingAccount(t *testing.T) {
+ 			f := newCodexAPIFailoverFixture(1, 2, 3)
+ 			f.replies[1] = first
+ 			test.configure(f)
+-
+-			writer, rows := f.serve(t, newCodexAPIResponsesRequest(`{"model":"gpt-5.1"}`))
+-
+-			require.Equal(t, test.want.status, writer.Code)
+-			require.Equal(t, test.want.body, writer.Body.String())
+-			for _, name := range []string{"Content-Type", "X-Codex-Primary-Used-Percent", "X-Second"} {
+-				require.Equal(t, test.want.header.Get(name), writer.Header().Get(name), name)
+-			}
+-			require.Equal(t, append([]string{"acquire 1", "send 1", "close 1", "release 1"}, test.events...), f.events)
+-			require.Empty(t, f.usage)
+-			require.Len(t, rows, test.failovers+1, "one row per failover and one for the error the client received")
+-			require.Equal(t, test.want.status, rows[len(rows)-1].StatusCode)
++			router := f.router(t)
++			synctest.Test(t, func(t *testing.T) {
++				writer, rows := f.serveOn(t, router, newCodexAPIResponsesRequest(`{"model":"gpt-5.1"}`))
++
++				require.Equal(t, test.want.status, writer.Code)
++				require.Equal(t, test.want.body, writer.Body.String())
++				for _, name := range []string{"Content-Type", "X-Codex-Primary-Used-Percent", "X-Second"} {
++					require.Equal(t, test.want.header.Get(name), writer.Header().Get(name), name)
++				}
++				require.Equal(t, append([]string{"acquire 1", "send 1", "close 1", "release 1"}, test.events...), f.events)
++				require.Empty(t, f.usage)
++				require.Len(t, rows, test.failovers+1, "one row per failover and one for the error the client received")
++				require.Equal(t, test.want.status, rows[len(rows)-1].StatusCode)
++				if test.want.status == http.StatusServiceUnavailable {
++					require.Nil(t, rows[1].AccountID, "the account that refused is not the busy one")
++				}
++			})
+ 		})
+ 	}
+ }
+diff --git a/backend/internal/handler/gateway_helper.go b/backend/internal/handler/gateway_helper.go
+index 46aee584e..27ac42329 100644
+--- a/backend/internal/handler/gateway_helper.go
++++ b/backend/internal/handler/gateway_helper.go
+@@ -431,18 +431,21 @@ func (h *ConcurrencyHelper) waitForSlotWithPing(c *gin.Context, slotType string,
+ 
+ // waitForSlotWithPingTimeout waits for a concurrency slot with a custom timeout.
+ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
+-	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
+-	defer cancel()
+-
+-	acquireSlot := func() (*service.AcquireResult, error) {
++	return h.pollSlotWithPingTimeout(c, slotType, func(ctx context.Context) (*service.AcquireResult, error) {
+ 		if slotType == "user" {
+ 			return h.concurrencyService.AcquireUserSlot(ctx, id, maxConcurrency)
+ 		}
+ 		return h.concurrencyService.AcquireAccountSlot(ctx, id, maxConcurrency)
+-	}
++	}, timeout, isStream, streamStarted, tryImmediate)
++}
++
++// pollSlotWithPingTimeout calls acquireSlot with backoff until it gets a slot or timeout passes.
++func (h *ConcurrencyHelper) pollSlotWithPingTimeout(c *gin.Context, slotType string, acquireSlot func(context.Context) (*service.AcquireResult, error), timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
++	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
++	defer cancel()
+ 
+ 	if tryImmediate {
+-		result, err := acquireSlot()
++		result, err := acquireSlot(ctx)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -505,7 +508,7 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType
+ 
+ 		case <-timer.C:
+ 			// Try to acquire slot
+-			result, err := acquireSlot()
++			result, err := acquireSlot(ctx)
+ 			if err != nil {
+ 				return nil, err
+ 			}
+diff --git a/backend/internal/server/routes/codex_api_gateway_test.go b/backend/internal/server/routes/codex_api_gateway_test.go
+index f7ef38b3a..344070621 100644
+--- a/backend/internal/server/routes/codex_api_gateway_test.go
++++ b/backend/internal/server/routes/codex_api_gateway_test.go
+@@ -73,6 +73,11 @@ type codexAPIRouteConcurrency struct {
+ 	active int
+ }
+ 
++// A request that finds the account busy is refused instead of waiting.
++func (s *codexAPIRouteConcurrency) IncrementAccountWaitCount(context.Context, int64, int) (bool, error) {
++	return false, nil
++}
++
+ func (s *codexAPIRouteConcurrency) AcquireAccountSlot(_ context.Context, _ int64, limit int, _ string) (bool, error) {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
