@@ -118,6 +118,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 		}
 	}
 	var raw, body []byte
+	var imageRequest bool
 	requestModel := c.Query("model")
 	if c.Request.Method == http.MethodPost {
 		bodyLimit := service.CodexAPIRequestBodyLimit(target)
@@ -160,6 +161,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 			imageEndpoint = "/v1/images/" + target[strings.LastIndex(target, "/")+1:]
 		}
 		if service.IsExplicitImageGenerationIntent(imageEndpoint, model, body) {
+			imageRequest = true
 			if !service.GroupAllowsImageGeneration(key.Group) {
 				h.errorResponse(c, http.StatusForbidden, "permission_error", service.ImageGenerationPermissionMessage())
 				return
@@ -177,6 +179,17 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 	if err != nil {
 		h.errorResponse(c, http.StatusConflict, "invalid_request_error", "Codex API resource unavailable for this key")
 		return
+	}
+	// Accounts tied for first place share the sessions. Other endpoints and image
+	// generation stay with the account listed first.
+	if strings.HasSuffix(target, "/responses") || strings.HasSuffix(target, "/responses/compact") {
+		session := service.ExtractClientSessionID(c)
+		if session == "" {
+			session = gjson.GetBytes(body, "prompt_cache_key").String()
+		}
+		if !imageRequest {
+			accounts = service.SpreadCodexAPIAccounts(accounts, *key.GroupID, session)
+		}
 	}
 	// Another account can take over only if the request is not bound to one and
 	// its body, if any, was buffered and can be sent again.
@@ -324,7 +337,7 @@ func readCodexAPIAllowanceError(ctx context.Context, response *http.Response) ([
 	}
 	for _, field := range []string{"error.type", "error.code"} {
 		switch gjson.GetBytes(body, field).String() {
-		case "usage_limit_reached", "usage_not_included", "insufficient_quota", "credit_balance_exhausted":
+		case "usage_limit_reached", "usage_not_included", "insufficient_quota", "credit_balance_exhausted", "subscription_sharing_usage_limit_exceeded":
 			return body, true
 		}
 	}
