@@ -18,18 +18,20 @@ every account busy still answers 503.
 A rejected login (401, or a deactivated workspace) and a gateway that cannot be
 connected to now move a request on to the next account, like a spent allowance.
 ---
- backend/internal/handler/codex_api_gateway.go | 141 ++++++++++++++----
- .../handler/codex_api_gateway_test.go         | 139 ++++++++++++++++-
+ backend/internal/handler/codex_api_gateway.go | 158 +++++++++++++----
+ .../handler/codex_api_gateway_test.go         | 163 +++++++++++++++++-
  .../internal/handler/codex_api_websocket.go   |  15 +-
  .../codex_api_group_guard_integration_test.go |  10 +-
  backend/internal/service/account_codex_api.go |  10 +-
  .../service/account_codex_api_test.go         |   8 +-
+ .../internal/service/billing_cache_service.go |  10 +-
  backend/internal/service/codex_api_group.go   |  23 ++-
  .../internal/service/codex_api_group_test.go  |  20 ++-
- 8 files changed, 320 insertions(+), 46 deletions(-)
+ .../internal/service/codex_api_resources.go   |   6 +-
+ 10 files changed, 373 insertions(+), 50 deletions(-)
 
 diff --git a/backend/internal/handler/codex_api_gateway.go b/backend/internal/handler/codex_api_gateway.go
-index ac4b21a6514a572463d35dc0c8cc0ae1eb505ad7..21161e6938560d1a95a39e1822bab6e9914aa470 100644
+index ac4b21a6514a572463d35dc0c8cc0ae1eb505ad7..1a88a3d63e5975305434a165c38d54abfd0288df 100644
 --- a/backend/internal/handler/codex_api_gateway.go
 +++ b/backend/internal/handler/codex_api_gateway.go
 @@ -8,2 +8,3 @@ import (
@@ -50,11 +52,16 @@ index ac4b21a6514a572463d35dc0c8cc0ae1eb505ad7..21161e6938560d1a95a39e1822bab6e9
  	if target == "" {
 +		c.Abort()
  		h.errorResponse(c, http.StatusNotFound, "not_found_error", "Endpoint not supported by Codex API accounts")
-@@ -59,3 +62,23 @@ func (h *OpenAIGatewayHandler) CodexAPIDispatch(c *gin.Context) {
+@@ -59,3 +62,28 @@ func (h *OpenAIGatewayHandler) CodexAPIDispatch(c *gin.Context) {
  	}
 -	h.forwardCodexAPI(c, key, accounts, target)
 +	if h.forwardCodexAPI(c, key, accounts, target, backup && codexAPIBackupRoute(c.Request.URL.Path)) {
-+		// Ordinary scheduling skips Codex API accounts, so it picks a backup.
++		// Ordinary scheduling skips Codex API accounts, so it picks a backup. Its
++		// eligibility check must not count the request a second time. A socket
++		// keeps its context for later turns, which are counted as usual.
++		if !service.CodexAPIWebSocketRequest(c.Request) {
++			c.Request = c.Request.WithContext(service.WithRPMCounted(c.Request.Context()))
++		}
 +		c.Next()
 +		return
 +	}
@@ -75,14 +82,32 @@ index ac4b21a6514a572463d35dc0c8cc0ae1eb505ad7..21161e6938560d1a95a39e1822bab6e9
 +	}
 +	return false
  }
-@@ -99,3 +122,5 @@ func logCodexAPIRequestBodyFailure(c *gin.Context, key *service.APIKey, target,
+@@ -99,3 +127,5 @@ func logCodexAPIRequestBodyFailure(c *gin.Context, key *service.APIKey, target,
  
 -func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIKey, accounts []service.Account, target string) {
 +// forwardCodexAPI answers the request with one of the accounts. It returns true,
 +// having written nothing, when none can take it and backup allows handing it on.
 +func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIKey, accounts []service.Account, target string, backup bool) (useBackup bool) {
  	ctx := c.Request.Context()
-@@ -204,4 +229,15 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+@@ -126,3 +156,11 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 		// inspection copy; an unencoded body needs none.
+-		err = pkghttputil.ReserveRequestBodyMemory(ctx, int64(len(raw)))
++		// A backup reads and charges the body again, so with one in reserve these
++		// charges end with this function.
++		bodyCtx := ctx
++		if backup {
++			var releaseBody func()
++			bodyCtx, releaseBody = pkghttputil.WithRequestBodyMemoryScope(ctx)
++			defer releaseBody()
++		}
++		err = pkghttputil.ReserveRequestBodyMemory(bodyCtx, int64(len(raw)))
+ 		if err == nil {
+@@ -130,3 +168,3 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 			if encoding := strings.TrimSpace(c.GetHeader("Content-Encoding")); encoding != "" && !strings.EqualFold(encoding, "identity") {
+-				inspection := c.Request.Clone(ctx)
++				inspection := c.Request.Clone(bodyCtx)
+ 				inspection.Body = io.NopCloser(bytes.NewReader(raw))
+@@ -204,4 +242,15 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
  	}
 +	// The buffered body is sent from the start to every account that is tried.
 +	rewind := func() {
@@ -93,23 +118,23 @@ index ac4b21a6514a572463d35dc0c8cc0ae1eb505ad7..21161e6938560d1a95a39e1822bab6e9
  	pinnedAccount, err := h.gatewayService.CodexAPIResourceAccount(ctx, key, body, service.CodexAPICallID(c.Request))
  	if err != nil {
 +		// A backup's responses and files are not recorded here.
-+		if backup {
++		if backup && errors.Is(err, service.ErrCodexAPIResourceUnknown) {
 +			rewind()
 +			return true
 +		}
  		h.errorResponse(c, http.StatusConflict, "invalid_request_error", "Codex API resource unavailable for this key")
-@@ -230,2 +266,3 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+@@ -230,2 +279,3 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
  	}
 +	backup = backup && pinnedAccount == 0
  	var account, firstRefusedAccount *service.Account
-@@ -233,2 +270,6 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+@@ -233,2 +283,6 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
  	var firstRefusalBody []byte
 +	unreachable := false
 +	drop := func(gone *service.Account) {
 +		candidates = slices.DeleteFunc(candidates, func(a *service.Account) bool { return a == gone })
 +	}
  	for len(candidates) > 0 {
-@@ -246,2 +287,8 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+@@ -246,2 +300,8 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
  			if errors.As(err, &busy) || errors.As(err, &queueFull) {
 +				// Waiting did not help. A WebSocket handshake does not wait, and
 +				// its client falls back to HTTP, which does.
@@ -118,7 +143,7 @@ index ac4b21a6514a572463d35dc0c8cc0ae1eb505ad7..21161e6938560d1a95a39e1822bab6e9
 +					return true
 +				}
  				message = "No available Codex API account"
-@@ -259,4 +306,6 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+@@ -259,4 +319,6 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
  		service.SetOpsUpstreamEndpoint(c, target)
 +		var errorBody []byte
  		if webSocket {
@@ -126,7 +151,7 @@ index ac4b21a6514a572463d35dc0c8cc0ae1eb505ad7..21161e6938560d1a95a39e1822bab6e9
 +			var refusal *http.Response
 +			refusal, errorBody, err = h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start, canFailOver, func() {
  				release()
-@@ -264,8 +313,10 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+@@ -264,8 +326,10 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
  			})
 -			return
 -		}
@@ -142,7 +167,7 @@ index ac4b21a6514a572463d35dc0c8cc0ae1eb505ad7..21161e6938560d1a95a39e1822bab6e9
  		}
 -		response, err = h.gatewayService.RoundTripCodexAPI(ctx, candidate, c.Request, target)
  		if err != nil {
-@@ -274,2 +325,9 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+@@ -274,2 +338,9 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
  			}
 +			if canFailOver && codexAPIUnreachable(err) {
 +				logger.L().Warn("codex_api.account_unreachable", zap.Int64("account_id", candidate.ID), zap.Error(err))
@@ -152,7 +177,7 @@ index ac4b21a6514a572463d35dc0c8cc0ae1eb505ad7..21161e6938560d1a95a39e1822bab6e9
 +				continue
 +			}
  			service.AppendCodexAPIUpstreamError(c, candidate, 0, nil, err.Error())
-@@ -285,7 +343,6 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+@@ -285,7 +356,6 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
  		defer closeResponse()
 -		var errorBody []byte
 -		if response.StatusCode >= http.StatusBadRequest {
@@ -162,7 +187,7 @@ index ac4b21a6514a572463d35dc0c8cc0ae1eb505ad7..21161e6938560d1a95a39e1822bab6e9
 -		if canFailOver && codexAPIAllowanceRefused(response.StatusCode, errorBody) {
 +		if canFailOver && codexAPIRefused(response.StatusCode, errorBody) {
  			closeResponse()
-@@ -298,5 +355,5 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+@@ -298,5 +368,5 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
  			}
 -			candidates = slices.DeleteFunc(candidates, func(a *service.Account) bool { return a == candidate })
 -			if len(candidates) > 0 {
@@ -171,25 +196,25 @@ index ac4b21a6514a572463d35dc0c8cc0ae1eb505ad7..21161e6938560d1a95a39e1822bab6e9
 +			if len(candidates) > 0 || backup {
 +				h.enqueueCodexAPIFailoverOpsEntry(c, key, candidate.ID, target, requestModel, response.StatusCode, errorBody)
  			}
-@@ -311,2 +368,6 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+@@ -311,2 +381,6 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
  	if account == nil {
 +		if backup && ctx.Err() == nil {
 +			rewind()
 +			return true
 +		}
  		if firstRefusal != nil {
-@@ -318,2 +379,6 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+@@ -318,2 +392,6 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
  		}
 +		if unreachable {
 +			h.errorResponse(c, http.StatusBadGateway, "api_error", "Codex API request failed")
 +			return
 +		}
  		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "No available Codex API account")
-@@ -369,2 +434,3 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+@@ -369,2 +447,3 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
  	h.recordCodexAPIUsage(c, key, account, target, body, response.Header, start, relayErr != nil, result)
 +	return
  }
-@@ -446,11 +512,24 @@ func readCodexAPIErrorBody(ctx context.Context, response *http.Response) []byte
+@@ -446,11 +525,24 @@ func readCodexAPIErrorBody(ctx context.Context, response *http.Response) []byte
  
 -// codexAPIAllowanceRefused reports whether the upstream refused the request
 -// because its account has no allowance left.
@@ -223,7 +248,7 @@ index ac4b21a6514a572463d35dc0c8cc0ae1eb505ad7..21161e6938560d1a95a39e1822bab6e9
 +	for _, field := range fields {
 +		if slices.Contains(codes, gjson.GetBytes(body, field).String()) {
  			return true
-@@ -461,7 +540,6 @@ func codexAPIAllowanceRefused(status int, body []byte) bool {
+@@ -461,7 +553,6 @@ func codexAPIAllowanceRefused(status int, body []byte) bool {
  
 -// enqueueCodexAPIFailoverOpsEntry records an allowance error that the client
 -// does not see because another account takes over. It is queued before the next
@@ -235,14 +260,14 @@ index ac4b21a6514a572463d35dc0c8cc0ae1eb505ad7..21161e6938560d1a95a39e1822bab6e9
 +// that attempt's stream can run for minutes.
 +func (h *OpenAIGatewayHandler) enqueueCodexAPIFailoverOpsEntry(c *gin.Context, key *service.APIKey, accountID int64, target, model string, upstreamStatus int, errorBody []byte) {
  	entry := newCodexAPIOpsEntry(c, key, accountID, target, model)
-@@ -471,2 +549,5 @@ func (h *OpenAIGatewayHandler) enqueueCodexAPIFailoverOpsEntry(c *gin.Context, k
+@@ -471,2 +562,5 @@ func (h *OpenAIGatewayHandler) enqueueCodexAPIFailoverOpsEntry(c *gin.Context, k
  	entry.ErrorMessage = "Account has no allowance left; request continues on another account"
 +	if upstreamStatus != http.StatusTooManyRequests {
 +		entry.ErrorMessage = "Account login rejected; request continues on another account"
 +	}
  	entry.ErrorBody = string(errorBody)
 diff --git a/backend/internal/handler/codex_api_gateway_test.go b/backend/internal/handler/codex_api_gateway_test.go
-index 6c1dcbd0805785ad4c79a2456fb2547e0ce77c8e..1f8e4bfdcd09d6d193b52c6a6e58362a8674e61e 100644
+index 6c1dcbd0805785ad4c79a2456fb2547e0ce77c8e..f3b2aada94857869ac3e0551a4a0d3b67c83e507 100644
 --- a/backend/internal/handler/codex_api_gateway_test.go
 +++ b/backend/internal/handler/codex_api_gateway_test.go
 @@ -9,2 +9,3 @@ import (
@@ -253,31 +278,35 @@ index 6c1dcbd0805785ad4c79a2456fb2547e0ce77c8e..1f8e4bfdcd09d6d193b52c6a6e58362a
  	"strings"
 +	"sync/atomic"
  	"testing"
-@@ -524,2 +526,4 @@ type codexAPIFailoverFixture struct {
+@@ -524,2 +526,5 @@ type codexAPIFailoverFixture struct {
  	resources service.GatewayCache
 +	// backup holds the bodies that reached ordinary routing.
-+	backup [][]byte
++	backup   [][]byte
++	onBackup func(*gin.Context)
  }
-@@ -635,2 +639,3 @@ func (f *codexAPIFailoverFixture) router(t *testing.T) *gin.Engine {
+@@ -635,2 +640,3 @@ func (f *codexAPIFailoverFixture) router(t *testing.T) *gin.Engine {
  	cfg.Gateway.Scheduling.FallbackMaxWaiting = 100
 +	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
  	group := &service.Group{ID: 7, Platform: service.PlatformOpenAI, RateMultiplier: 1}
-@@ -648,3 +653,8 @@ func (f *codexAPIFailoverFixture) router(t *testing.T) *gin.Engine {
+@@ -648,3 +654,11 @@ func (f *codexAPIFailoverFixture) router(t *testing.T) *gin.Engine {
  			c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 1, Concurrency: 1})
 -		}, h.CodexAPIDispatch)
 +		}, h.CodexAPIDispatch, func(c *gin.Context) {
 +			body, err := io.ReadAll(c.Request.Body)
 +			require.NoError(t, err)
 +			f.backup = append(f.backup, body)
++			if f.onBackup != nil {
++				f.onBackup(c)
++			}
 +			c.Status(http.StatusAccepted)
 +		})
  	}
-@@ -798,3 +808,3 @@ func TestCodexAPIOtherOutcomesStayOnFirstAccount(t *testing.T) {
+@@ -798,3 +812,3 @@ func TestCodexAPIOtherOutcomesStayOnFirstAccount(t *testing.T) {
  		{name: "429 too long to classify", reply: codexAPIReply{status: http.StatusTooManyRequests, body: long}},
 -		{name: "unauthorized", reply: codexAPIReply{status: http.StatusUnauthorized, body: codexAPIUsageLimitBody}},
 +		{name: "payment required for another reason", reply: codexAPIReply{status: http.StatusPaymentRequired, body: `{"detail":{"code":"other"}}`}},
  		{name: "server error", reply: codexAPIReply{status: http.StatusServiceUnavailable, body: codexAPIUsageLimitBody}},
-@@ -888 +898,126 @@ func TestCodexAPITiedAccountsShareSessions(t *testing.T) {
+@@ -888 +902,146 @@ func TestCodexAPITiedAccountsShareSessions(t *testing.T) {
  }
 +
 +var codexAPIBackupAccount = service.Account{ID: 9, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true}
@@ -404,6 +433,26 @@ index 6c1dcbd0805785ad4c79a2456fb2547e0ce77c8e..1f8e4bfdcd09d6d193b52c6a6e58362a
 +	}
 +	require.EqualValues(t, 1, handshakes.Load())
 +}
++
++func TestCodexAPIBackupIsNotChargedTwiceForTheBody(t *testing.T) {
++	f := newCodexAPIFailoverFixture(1)
++	f.accounts = append(f.accounts, codexAPIBackupAccount)
++	f.accounts[0].Schedulable = false
++	const body = `{"model":"gpt-5.1"}`
++	request := newCodexAPIResponsesRequest(body)
++	ctx, release := pkghttputil.WithRequestBodyMemoryBudget(request.Context(), pkghttputil.NewBodyMemoryBudget(int64(len(body))))
++	defer release()
++	var backupErr error
++	router := f.router(t)
++	f.onBackup = func(c *gin.Context) {
++		backupErr = pkghttputil.ReserveRequestBodyMemory(c.Request.Context(), int64(len(body)))
++	}
++
++	writer, _ := f.serveOn(t, router, request.WithContext(ctx))
++
++	require.Equal(t, http.StatusAccepted, writer.Code)
++	require.NoError(t, backupErr, "the whole budget is free for ordinary routing")
++}
 diff --git a/backend/internal/handler/codex_api_websocket.go b/backend/internal/handler/codex_api_websocket.go
 index 71cd75695eb5c0051ab7bc5c4533ac0783dbe984..6b2bf74637a3c3aee57e77949d7c81e47c8c4327 100644
 --- a/backend/internal/handler/codex_api_websocket.go
@@ -505,6 +554,26 @@ index 13d8f5cb58c73f568c9db6cb2918cea6978d93bc..1e202f14a59c49cf368703f1e4811e94
 +	require.NoError(t, ValidateCodexAPIGroupMembership(group, []Account{codex, backup}))
 +	for _, other := range []Account{{Platform: PlatformOpenAI, Type: AccountTypeOAuth}, {Platform: PlatformAnthropic, Type: AccountTypeAPIKey}} {
  		require.Error(t, ValidateCodexAPIGroupMembership(group, []Account{other, codex}))
+diff --git a/backend/internal/service/billing_cache_service.go b/backend/internal/service/billing_cache_service.go
+index 398241a298a9a9057772bdf002fb977385c03b0e..90559c13c7aae52cfb2053c1a61bd5ebfd4c5b87 100644
+--- a/backend/internal/service/billing_cache_service.go
++++ b/backend/internal/service/billing_cache_service.go
+@@ -924,2 +924,10 @@ func (s *BillingCacheService) checkSimpleModeAPIKeyRateLimits(ctx context.Contex
+ 
++type rpmCountedKey struct{}
++
++// WithRPMCounted marks a request that an eligibility check has already counted
++// against the RPM limits.
++func WithRPMCounted(ctx context.Context) context.Context {
++	return context.WithValue(ctx, rpmCountedKey{}, true)
++}
++
+ // checkRPM 执行并行 RPM 限流，所有适用的限制同时生效，任一超限即拒绝：
+@@ -934,3 +942,3 @@ func (s *BillingCacheService) checkSimpleModeAPIKeyRateLimits(ctx context.Contex
+ func (s *BillingCacheService) checkRPM(ctx context.Context, user *User, group *Group) error {
+-	if s == nil || s.userRPMCache == nil || user == nil {
++	if s == nil || s.userRPMCache == nil || user == nil || ctx.Value(rpmCountedKey{}) != nil {
+ 		return nil
 diff --git a/backend/internal/service/codex_api_group.go b/backend/internal/service/codex_api_group.go
 index 20d17b7ecbf5b1a5e1eb69f07a102553c66ee947..5b1c4f6758869b0694f461d9548b5c123cc6f4ae 100644
 --- a/backend/internal/service/codex_api_group.go
@@ -574,3 +643,19 @@ index 84ee58297127c129b1bb10646e67d8c376f27576..700c910a6108802a44210455d66fe1d0
 +}
 +
  func TestCodexAPIGroupUsesMembershipPriority(t *testing.T) {
+diff --git a/backend/internal/service/codex_api_resources.go b/backend/internal/service/codex_api_resources.go
+index eb18eab09dd0a11b98e5d288746a6b0e6d71938e..271793d5605a83b31104b7820973d2f8cb759336 100644
+--- a/backend/internal/service/codex_api_resources.go
++++ b/backend/internal/service/codex_api_resources.go
+@@ -12,2 +12,6 @@ import (
+ 
++// ErrCodexAPIResourceUnknown reports a resource that no Codex API account
++// recorded for this key.
++var ErrCodexAPIResourceUnknown = errors.New("codex API resource not owned by this key")
++
+ func codexAPIResourceKey(apiKeyID int64, resource string) string {
+@@ -40,3 +44,3 @@ func (s *OpenAIGatewayService) CodexAPIResourceAccount(ctx context.Context, key
+ 			if err == nil || errors.Is(err, ErrStickySessionNotFound) {
+-				return 0, fmt.Errorf("codex API resource not owned by this key")
++				return 0, ErrCodexAPIResourceUnknown
+ 			}

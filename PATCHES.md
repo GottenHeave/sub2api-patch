@@ -68,7 +68,7 @@ Rows 30 to 34 were added on 2026-12-30.
 | 31: Codex API WebSocket turn slots | Hold the user and account concurrency slots of a Responses WebSocket only while a turn is generating | Dedicated handlers, turn hooks in the shared WS relay, and tests | 7 | +652 / -15 |
 | 32: Codex API failure attribution | Record upstream HTTP, handshake, stream and WebSocket turn failures in ops logs with the account, upstream status, error code and message; client bytes and billing are unchanged | Dedicated handlers, usage observer, HTTP bridge and tests | 7 | +510 / -60 |
 | 33: Codex API request queue | Wait for a user slot and then for the first usable account with a free slot, with upstream's queue limits, instead of refusing at once; count buffered request bytes once | Dedicated handler, slot polling helper and tests | 6 | +408 / -69 |
-| 34: Codex API backup accounts | Let OpenAI API key accounts join a Codex API group and serve through ordinary routing only when no Codex API account can: none usable, all refused (no allowance, login rejected), unreachable, or the request queue gave up | Group membership rule and ordering, dedicated handlers and tests | 8 | +320 / -46 |
+| 34: Codex API backup accounts | Let OpenAI API key accounts join a Codex API group and serve through ordinary routing only when no Codex API account can: none usable, all refused (no allowance, login rejected), unreachable, or the request queue gave up | Group membership rule and ordering, dedicated handlers and tests | 10 | +373 / -50 |
 
 ## Behavior boundaries
 
