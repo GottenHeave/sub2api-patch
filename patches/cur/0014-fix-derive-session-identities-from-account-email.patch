@@ -9,12 +9,14 @@ Subject: [PATCH] Scope outbound session identities by email and workspace
  .../internal/service/account_test_service.go  |   5 +-
  ...ccount_test_service_openai_compact_test.go |  20 +-
  .../service/gateway_claude_oauth_body.go      |  50 ++--
+ .../service/chat_completions_metadata_test.go |   2 +-
  .../service/gateway_oauth_metadata_test.go    |  15 +-
  backend/internal/service/identity_service.go  |  13 +-
  .../service/identity_service_order_test.go    |   4 +-
+ .../service/identity_service_other_clients_test.go | 4 +++-
  .../openai_agent_identity_compat_test.go      |   2 +
  .../internal/service/openai_compact_probe.go  |  14 +-
- 10 files changed, 345 insertions(+), 56 deletions(-)
+ 12 files changed, 349 insertions(+), 58 deletions(-)
  create mode 100644 backend/internal/service/account_email_identity.go
  create mode 100644 backend/internal/service/account_email_identity_test.go
 
@@ -604,6 +606,35 @@ index d1e122741..f20550302 100644
  			"session_id_masking_enabled": true,
  		},
  	}
+diff --git a/backend/internal/service/identity_service_other_clients_test.go b/backend/internal/service/identity_service_other_clients_test.go
+index 6005d2a07..558f62abd 100644
+--- a/backend/internal/service/identity_service_other_clients_test.go
++++ b/backend/internal/service/identity_service_other_clients_test.go
+@@ -54,7 +54,7 @@ func TestClaudeCodeRequestKeepsItsIdentityAfterOtherClients(t *testing.T) {
+ 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+ 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+ 		c.Request.Header = headers.Clone()
+-		account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{"account_uuid": "acc-1"}}
++		account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{"account_uuid": "acc-1", "email_address": "owner@example.com"}}
+ 		body := []byte(`{"model":"claude-haiku-4-5","system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.81; cc_entrypoint=cli; cch=00000;"}],"metadata":{"user_id":"{\"device_id\":\"d\",\"account_uuid\":\"\",\"session_id\":\"0b0f4f6e-6c1c-4a53-9c43-3c2f6a5d9b01\"}"},"messages":[{"role":"user","content":"hi"}]}`)
+ 		var req *http.Request
+ 		var wireBody []byte
+@@ -95,6 +95,7 @@ func TestClaudeCodeRequestKeepsItsIdentityAfterOtherClients(t *testing.T) {
+ 						clientID := cache.fingerprint.ClientID
+ 						got, userID := send(t, cache, sdkHeaders(cli.UserAgent, cli), countTokens, false)
+ 						requireIdentity(t, want, got)
++						require.Equal(t, "acc-1", gjson.Get(userID, "account_uuid").String())
+ 						require.Equal(t, clientID, gjson.Get(userID, "device_id").String())
+ 					}
+ 				})
+@@ -116,6 +117,7 @@ func TestClaudeCodeRequestKeepsItsIdentityAfterOtherClients(t *testing.T) {
+ 					}
+ 					got, userID := send(t, cache, headers, countTokens, false)
+ 					requireIdentity(t, want, got)
++					require.Equal(t, "acc-1", gjson.Get(userID, "account_uuid").String())
+ 					require.Equal(t, "client-1", gjson.Get(userID, "device_id").String())
+ 				})
+ 			}
 diff --git a/backend/internal/service/openai_agent_identity_compat_test.go b/backend/internal/service/openai_agent_identity_compat_test.go
 index c576a4c40..f55bcc968 100644
 --- a/backend/internal/service/openai_agent_identity_compat_test.go
