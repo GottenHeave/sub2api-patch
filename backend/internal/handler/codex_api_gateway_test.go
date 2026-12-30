@@ -495,6 +495,10 @@ type codexAPIBoundResourceCache struct {
 	accountID int64
 }
 
+func (c codexAPIBoundResourceCache) SetSessionAccountID(context.Context, int64, string, int64, time.Duration) error {
+	return nil
+}
+
 func (c codexAPIBoundResourceCache) GetSessionAccountID(context.Context, int64, string) (int64, error) {
 	return c.accountID, nil
 }
@@ -506,6 +510,9 @@ type codexAPIFailoverFixture struct {
 	helperConcurrencyCacheStub
 	events    []string
 	full      map[int64]bool
+	freeAt    map[int64]time.Time // when a full account gets room again
+	queueFull bool
+	waiting   int
 	broken    map[int64]bool
 	replies   map[int64]codexAPIReply
 	sent      [][]byte
@@ -521,6 +528,7 @@ func newCodexAPIFailoverFixture(accountIDs ...int64) *codexAPIFailoverFixture {
 	f := &codexAPIFailoverFixture{
 		helperConcurrencyCacheStub: helperConcurrencyCacheStub{userSeq: []bool{true}},
 		full:                       map[int64]bool{},
+		freeAt:                     map[int64]time.Time{},
 		broken:                     map[int64]bool{},
 		replies:                    map[int64]codexAPIReply{},
 		usage:                      make(chan *service.UsageLog, 4),
@@ -539,12 +547,32 @@ func (f *codexAPIFailoverFixture) AcquireAccountSlot(_ context.Context, accountI
 	if f.broken[accountID] {
 		return false, errors.New("slot store unavailable")
 	}
+	if freeAt, ok := f.freeAt[accountID]; ok && time.Now().Before(freeAt) {
+		return false, nil
+	}
 	if f.full[accountID] {
-		f.record("full", accountID)
+		if f.waiting == 0 {
+			f.record("full", accountID)
+		}
 		return false, nil
 	}
 	f.record("acquire", accountID)
 	return true, nil
+}
+
+func (f *codexAPIFailoverFixture) IncrementAccountWaitCount(_ context.Context, accountID int64, _ int) (bool, error) {
+	if f.queueFull {
+		return false, nil
+	}
+	f.waiting++
+	f.record("queue", accountID)
+	return true, nil
+}
+
+func (f *codexAPIFailoverFixture) DecrementAccountWaitCount(_ context.Context, accountID int64) error {
+	f.waiting--
+	f.record("leave", accountID)
+	return nil
 }
 
 func (f *codexAPIFailoverFixture) ReleaseAccountSlot(_ context.Context, accountID int64, _ string) error {
@@ -593,9 +621,18 @@ func (u codexAPIFailoverUpstream) Do(r *http.Request, _ string, accountID int64,
 // returns the response with the error rows that were queued.
 func (f *codexAPIFailoverFixture) serve(t *testing.T, request *http.Request) (*httptest.ResponseRecorder, []*service.OpsInsertErrorLogInput) {
 	t.Helper()
+	return f.serveOn(t, f.router(t), request)
+}
+
+// router is built outside a synctest bubble, since the gateway starts
+// goroutines that never end.
+func (f *codexAPIFailoverFixture) router(t *testing.T) *gin.Engine {
+	t.Helper()
 	setupOpsErrorLogTestQueue(t, 8)
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Default.RateMultiplier = 1
+	cfg.Gateway.Scheduling.FallbackWaitTimeout = 30 * time.Second
+	cfg.Gateway.Scheduling.FallbackMaxWaiting = 100
 	group := &service.Group{ID: 7, Platform: service.PlatformOpenAI, RateMultiplier: 1}
 	repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{group.ID: f.accounts}}
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
@@ -605,10 +642,17 @@ func (f *codexAPIFailoverFixture) serve(t *testing.T, request *http.Request) (*h
 	h := &OpenAIGatewayHandler{cfg: cfg, gatewayService: gateway, billingCacheService: billing, opsService: ops, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(f), SSEPingFormatComment, 0)}
 	router := gin.New()
 	router.Use(OpsErrorLoggerMiddleware(ops))
-	router.Any("/v1/*path", func(c *gin.Context) {
-		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 1, GroupID: &group.ID, Group: group, User: &service.User{ID: 1}})
-		c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 1, Concurrency: 1})
-	}, h.CodexAPIDispatch)
+	for _, path := range []string{"/v1/responses", "/v1/alpha/search"} {
+		router.Any(path, func(c *gin.Context) {
+			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 1, GroupID: &group.ID, Group: group, User: &service.User{ID: 1}})
+			c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 1, Concurrency: 1})
+		}, h.CodexAPIDispatch)
+	}
+	return router
+}
+
+func (f *codexAPIFailoverFixture) serveOn(t *testing.T, router *gin.Engine, request *http.Request) (*httptest.ResponseRecorder, []*service.OpsInsertErrorLogInput) {
+	t.Helper()
 	writer := httptest.NewRecorder()
 	router.ServeHTTP(writer, request)
 
@@ -707,12 +751,12 @@ func TestCodexAPIAllowanceErrorWithoutServingAccount(t *testing.T) {
 		{"every account refuses", func(f *codexAPIFailoverFixture) {
 			f.replies[2], f.replies[3] = second, second
 		}, first, []string{"acquire 2", "send 2", "close 2", "release 2", "acquire 3", "send 3", "close 3", "release 3"}, 2},
-		{"remaining accounts are full", func(f *codexAPIFailoverFixture) {
+		{"remaining accounts stay full", func(f *codexAPIFailoverFixture) {
 			f.full[2], f.full[3] = true, true
-		}, first, []string{"full 2", "full 3"}, 0},
+		}, codexAPIReply{status: http.StatusServiceUnavailable, header: http.Header{"Content-Type": {"application/json; charset=utf-8"}}, body: `{"error":{"message":"No available Codex API account","type":"api_error"}}`}, []string{"full 2", "full 3", "queue 2", "leave 2"}, 1},
 		{"place lookup fails", func(f *codexAPIFailoverFixture) {
 			f.broken[2] = true
-		}, first, nil, 0},
+		}, codexAPIReply{status: http.StatusServiceUnavailable, header: http.Header{"Content-Type": {"application/json; charset=utf-8"}}, body: `{"error":{"message":"Account concurrency unavailable","type":"api_error"}}`}, nil, 1},
 		{"next account answers another error", func(f *codexAPIFailoverFixture) {
 			f.replies[2] = codexAPIReply{status: http.StatusBadRequest, body: `{"error":{"type":"invalid_request_error"}}`}
 		}, codexAPIReply{status: http.StatusBadRequest, body: `{"error":{"type":"invalid_request_error"}}`}, []string{"acquire 2", "send 2", "close 2", "release 2"}, 1},
@@ -721,18 +765,23 @@ func TestCodexAPIAllowanceErrorWithoutServingAccount(t *testing.T) {
 			f := newCodexAPIFailoverFixture(1, 2, 3)
 			f.replies[1] = first
 			test.configure(f)
+			router := f.router(t)
+			synctest.Test(t, func(t *testing.T) {
+				writer, rows := f.serveOn(t, router, newCodexAPIResponsesRequest(`{"model":"gpt-5.1"}`))
 
-			writer, rows := f.serve(t, newCodexAPIResponsesRequest(`{"model":"gpt-5.1"}`))
-
-			require.Equal(t, test.want.status, writer.Code)
-			require.Equal(t, test.want.body, writer.Body.String())
-			for _, name := range []string{"Content-Type", "X-Codex-Primary-Used-Percent", "X-Second"} {
-				require.Equal(t, test.want.header.Get(name), writer.Header().Get(name), name)
-			}
-			require.Equal(t, append([]string{"acquire 1", "send 1", "close 1", "release 1"}, test.events...), f.events)
-			require.Empty(t, f.usage)
-			require.Len(t, rows, test.failovers+1, "one row per failover and one for the error the client received")
-			require.Equal(t, test.want.status, rows[len(rows)-1].StatusCode)
+				require.Equal(t, test.want.status, writer.Code)
+				require.Equal(t, test.want.body, writer.Body.String())
+				for _, name := range []string{"Content-Type", "X-Codex-Primary-Used-Percent", "X-Second"} {
+					require.Equal(t, test.want.header.Get(name), writer.Header().Get(name), name)
+				}
+				require.Equal(t, append([]string{"acquire 1", "send 1", "close 1", "release 1"}, test.events...), f.events)
+				require.Empty(t, f.usage)
+				require.Len(t, rows, test.failovers+1, "one row per failover and one for the error the client received")
+				require.Equal(t, test.want.status, rows[len(rows)-1].StatusCode)
+				if test.want.status == http.StatusServiceUnavailable {
+					require.Nil(t, rows[1].AccountID, "the account that refused is not the busy one")
+				}
+			})
 		})
 	}
 }

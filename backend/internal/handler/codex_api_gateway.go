@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -104,21 +105,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 		return
 	}
 	start := time.Now()
-	userRelease, acquired, err := h.concurrencyHelper.TryAcquireUserSlot(ctx, subject.UserID, subject.Concurrency)
-	if err != nil || !acquired {
-		h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", "User concurrency limit reached")
-		return
-	}
-	userRelease = sync.OnceFunc(userRelease)
-	defer userRelease()
-	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	if c.Request.Method == http.MethodPost || service.CodexAPIWebSocketRequest(c.Request) {
-		if err := h.billingCacheService.CheckBillingEligibility(ctx, key.User, key, key.Group, subscription, service.QuotaPlatform(ctx, key)); err != nil {
-			status, code, message, _ := billingErrorDetails(err)
-			h.errorResponse(c, status, code, message)
-			return
-		}
-	}
+	var err error
 	var raw, body []byte
 	var imageRequest bool
 	requestModel := c.Query("model")
@@ -134,10 +121,18 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 			h.errorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", "Unable to read request body")
 			return
 		}
-		// Decode only an inspection copy; retain the original wire representation.
-		inspection := c.Request.Clone(ctx)
-		inspection.Body = io.NopCloser(bytes.NewReader(raw))
-		body, err = pkghttputil.ReadRequestBodyWithPrealloc(inspection)
+		// The original wire representation is retained while the request waits and
+		// runs, so it counts towards the buffering budget. Decode only an
+		// inspection copy; an unencoded body needs none.
+		err = pkghttputil.ReserveRequestBodyMemory(ctx, int64(len(raw)))
+		if err == nil {
+			body = raw
+			if encoding := strings.TrimSpace(c.GetHeader("Content-Encoding")); encoding != "" && !strings.EqualFold(encoding, "identity") {
+				inspection := c.Request.Clone(ctx)
+				inspection.Body = io.NopCloser(bytes.NewReader(raw))
+				body, err = pkghttputil.ReadRequestBodyWithPrealloc(inspection)
+			}
+		}
 		if err != nil || int64(len(body)) > bodyLimit {
 			h.rejectCodexAPIRequestBodyInspection(c, key, target, int64(len(raw)), int64(len(body)), bodyLimit, err)
 			return
@@ -177,6 +172,36 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 			}
 		}
 	}
+	// No heartbeats are sent while the request waits for its slots. They would
+	// commit a success status, and Codex repeats a request whose upstream error
+	// arrives inside a stream. Waiting does not count as request duration.
+	waitStart := time.Now()
+	webSocket := service.CodexAPIWebSocketRequest(c.Request)
+	var userRelease func()
+	var acquired bool
+	if webSocket {
+		userRelease, acquired, err = h.concurrencyHelper.TryAcquireUserSlot(ctx, subject.UserID, subject.Concurrency)
+		if err != nil || !acquired {
+			h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", "User concurrency limit reached")
+			return
+		}
+	} else {
+		userRelease, acquired = h.acquireResponsesUserSlot(c, subject.UserID, subject.Concurrency, false, new(bool), requestLogger(c, "handler.codex_api"))
+		if !acquired {
+			return
+		}
+	}
+	start = start.Add(time.Since(waitStart))
+	userRelease = sync.OnceFunc(userRelease)
+	defer userRelease()
+	subscription, _ := middleware2.GetSubscriptionFromContext(c)
+	if c.Request.Method == http.MethodPost || webSocket {
+		if err := h.billingCacheService.CheckBillingEligibility(ctx, key.User, key, key.Group, subscription, service.QuotaPlatform(ctx, key)); err != nil {
+			status, code, message, _ := billingErrorDetails(err)
+			h.errorResponse(c, status, code, message)
+			return
+		}
+	}
 	pinnedAccount, err := h.gatewayService.CodexAPIResourceAccount(ctx, key, body, service.CodexAPICallID(c.Request))
 	if err != nil {
 		h.errorResponse(c, http.StatusConflict, "invalid_request_error", "Codex API resource unavailable for this key")
@@ -196,46 +221,51 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 	// Another account can take over only if the request is not bound to one and
 	// its body, if any, was buffered and can be sent again.
 	canFailOver := pinnedAccount == 0 && (c.Request.Method == http.MethodPost || c.Request.ContentLength == 0)
-	var account, failedAccount, firstRefusedAccount *service.Account
-	var response, firstRefusal *http.Response
-	var refusalBody, firstRefusalBody []byte
+	var candidates []*service.Account
 	for i := range accounts {
 		candidate := &accounts[i]
-		if pinnedAccount != 0 && candidate.ID != pinnedAccount {
-			continue
+		if (pinnedAccount == 0 || candidate.ID == pinnedAccount) && candidate.IsSchedulable() && !candidate.IsQuotaExceeded() {
+			candidates = append(candidates, candidate)
 		}
-		if !candidate.IsSchedulable() || candidate.IsQuotaExceeded() {
-			continue
-		}
-		release, acquired, err := h.concurrencyHelper.TryAcquireAccountSlot(ctx, candidate.ID, candidate.Concurrency)
+	}
+	var account, firstRefusedAccount *service.Account
+	var response, firstRefusal *http.Response
+	var firstRefusalBody []byte
+	for len(candidates) > 0 {
+		waitStart = time.Now()
+		candidate, release, err := h.acquireCodexAPIAccountSlot(c, key, candidates)
 		if err != nil {
-			if firstRefusal != nil {
-				break
+			if ctx.Err() != nil {
+				return
 			}
-			h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Account concurrency unavailable")
+			// Not an account that refused the request before.
+			c.Set(opsAccountIDKey, int64(0))
+			message := "Account concurrency unavailable"
+			var busy *ConcurrencyError
+			var queueFull *WaitQueueFullError
+			if errors.As(err, &busy) || errors.As(err, &queueFull) {
+				message = "No available Codex API account"
+			}
+			// Codex retries a 503, unlike a 429.
+			h.errorResponse(c, http.StatusServiceUnavailable, "api_error", message)
 			return
 		}
-		if !acquired {
-			continue
-		}
+		start = start.Add(time.Since(waitStart))
 		// Released early on failover and by an idle WebSocket, otherwise when the
 		// request ends.
 		release = sync.OnceFunc(release)
 		defer release()
 		setOpsSelectedAccount(c, candidate.ID, candidate.Platform)
 		service.SetOpsUpstreamEndpoint(c, target)
-		if service.CodexAPIWebSocketRequest(c.Request) {
+		if webSocket {
 			h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start, func() {
 				release()
 				userRelease()
 			})
 			return
 		}
-		if firstRefusal != nil {
-			h.enqueueCodexAPIFailoverOpsEntry(c, key, failedAccount.ID, target, requestModel, refusalBody)
-			if c.Request.Method == http.MethodPost {
-				c.Request.Body = io.NopCloser(bytes.NewReader(raw))
-			}
+		if firstRefusal != nil && c.Request.Method == http.MethodPost {
+			c.Request.Body = io.NopCloser(bytes.NewReader(raw))
 		}
 		response, err = h.gatewayService.RoundTripCodexAPI(ctx, candidate, c.Request, target)
 		if err != nil {
@@ -266,7 +296,10 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 			if ctx.Err() != nil {
 				break
 			}
-			failedAccount, refusalBody = candidate, errorBody
+			candidates = slices.DeleteFunc(candidates, func(a *service.Account) bool { return a == candidate })
+			if len(candidates) > 0 {
+				h.enqueueCodexAPIFailoverOpsEntry(c, key, candidate.ID, target, requestModel, errorBody)
+			}
 			continue
 		}
 		account = candidate
@@ -334,6 +367,59 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 	}
 	result.Model = requestModel
 	h.recordCodexAPIUsage(c, key, account, target, body, response.Header, start, relayErr != nil, result)
+}
+
+// acquireCodexAPIAccountSlot takes a slot on the first candidate that has one.
+// When all are busy, an HTTP request waits with the limits of the other gateway
+// routes for whichever slot frees first. A WebSocket handshake does not wait:
+// it holds its slot only until it is connected and each turn then waits.
+func (h *OpenAIGatewayHandler) acquireCodexAPIAccountSlot(c *gin.Context, key *service.APIKey, candidates []*service.Account) (*service.Account, func(), error) {
+	ctx := c.Request.Context()
+	var selected *service.Account
+	acquire := func(ctx context.Context) (*service.AcquireResult, error) {
+		for _, candidate := range candidates {
+			release, acquired, err := h.concurrencyHelper.TryAcquireAccountSlot(ctx, candidate.ID, candidate.Concurrency)
+			if err != nil {
+				return nil, err
+			}
+			if acquired {
+				selected = candidate
+				return &service.AcquireResult{Acquired: true, ReleaseFunc: release}, nil
+			}
+		}
+		return &service.AcquireResult{}, nil
+	}
+	result, err := acquire(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if result.Acquired {
+		return selected, result.ReleaseFunc, nil
+	}
+	if service.CodexAPIWebSocketRequest(c.Request) {
+		return nil, nil, &ConcurrencyError{SlotType: "account"}
+	}
+	// The queue is counted on the account that is first in line.
+	queue, limits := candidates[0].ID, h.cfg.Gateway.Scheduling
+	started := time.Now()
+	canWait, err := h.concurrencyHelper.IncrementAccountWaitCount(ctx, queue, limits.FallbackMaxWaiting)
+	if err != nil {
+		return nil, nil, err
+	}
+	var release func()
+	if canWait {
+		defer h.concurrencyHelper.DecrementAccountWaitCount(ctx, queue)
+		release, err = h.concurrencyHelper.pollSlotWithPingTimeout(c, "account", acquire, limits.FallbackWaitTimeout, false, nil, false)
+	} else {
+		err = &WaitQueueFullError{SlotType: "account"}
+	}
+	fields := []zap.Field{zap.Int64("api_key_id", key.ID), zap.Int64("queue_account_id", queue), zap.Duration("waited", time.Since(started))}
+	if err != nil {
+		requestLogger(c, "handler.codex_api").Warn("codex_api.account_slot_unavailable", append(fields, zap.Error(err))...)
+		return nil, nil, err
+	}
+	requestLogger(c, "handler.codex_api").Info("codex_api.account_slot_waited", append(fields, zap.Int64("account_id", selected.ID))...)
+	return selected, release, nil
 }
 
 // readCodexAPIErrorBody returns the decoded body of an error response, or nil if
