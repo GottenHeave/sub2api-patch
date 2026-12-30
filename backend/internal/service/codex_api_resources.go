@@ -10,6 +10,10 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// ErrCodexAPIResourceUnknown reports a resource that no Codex API account
+// recorded for this key.
+var ErrCodexAPIResourceUnknown = errors.New("codex API resource not owned by this key")
+
 func codexAPIResourceKey(apiKeyID int64, resource string) string {
 	return fmt.Sprintf("codex-api-resource:%d:%x", apiKeyID, sha256.Sum256([]byte(resource)))
 }
@@ -38,7 +42,7 @@ func (s *OpenAIGatewayService) CodexAPIResourceAccount(ctx context.Context, key 
 		id, err := s.cache.GetSessionAccountID(ctx, derefGroupID(key.GroupID), codexAPIResourceKey(key.ID, resource))
 		if err != nil || id <= 0 {
 			if err == nil || errors.Is(err, ErrStickySessionNotFound) {
-				return 0, fmt.Errorf("codex API resource not owned by this key")
+				return 0, ErrCodexAPIResourceUnknown
 			}
 			return 0, err
 		}
