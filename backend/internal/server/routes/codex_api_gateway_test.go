@@ -291,11 +291,6 @@ func TestCodexAPIRoutesWebSocketRelay(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = conn.CloseNow() }()
 	require.Equal(t, "/backend-api/codex/responses?future=a%20b|Bearer upstream", <-seen)
-	blocked := httptest.NewRecorder()
-	request := httptest.NewRequest("GET", "/v1/models", nil)
-	request.Header.Set("Authorization", "Bearer local")
-	router.ServeHTTP(blocked, request)
-	require.Equal(t, http.StatusServiceUnavailable, blocked.Code)
 	for _, kind := range []coderws.MessageType{coderws.MessageText, coderws.MessageBinary} {
 		payload := []byte(`{ "type":"response.create", "model":"future-model", "namespace":"original" }`)
 		require.NoError(t, conn.Write(ctx, kind, payload))
@@ -303,6 +298,14 @@ func TestCodexAPIRoutesWebSocketRelay(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, kind, gotKind)
 		require.Equal(t, payload, got)
+		if kind == coderws.MessageText {
+			// The turn has no terminal event yet, so it still holds the account.
+			blocked := httptest.NewRecorder()
+			request := httptest.NewRequest("GET", "/v1/models", nil)
+			request.Header.Set("Authorization", "Bearer local")
+			router.ServeHTTP(blocked, request)
+			require.Equal(t, http.StatusServiceUnavailable, blocked.Code)
+		}
 	}
 }
 
