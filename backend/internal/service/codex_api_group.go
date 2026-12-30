@@ -10,6 +10,7 @@ import (
 
 // CodexAPIGroupAccounts inspects all members, including disabled accounts, so
 // disabling a dedicated account cannot switch the group's protocol behavior.
+// Codex API accounts come first, in serving order, then the backups.
 func (s *OpenAIGatewayService) CodexAPIGroupAccounts(ctx context.Context, groupID int64) ([]Account, bool, error) {
 	members, err := s.accountRepo.ListAllWithFilters(ctx, "", "", "", "", groupID, "")
 	if err != nil {
@@ -23,11 +24,14 @@ func (s *OpenAIGatewayService) CodexAPIGroupAccounts(ctx context.Context, groupI
 		return nil, false, nil
 	}
 	for i := range members {
-		if !members[i].IsCodexAPI() {
+		if !members[i].IsCodexAPI() && !members[i].IsCodexAPIBackup() {
 			return nil, true, fmt.Errorf("codex API group contains other account types")
 		}
 	}
 	sort.SliceStable(members, func(i, j int) bool {
+		if members[i].IsCodexAPI() != members[j].IsCodexAPI() {
+			return members[i].IsCodexAPI()
+		}
 		a, b := codexAPIMembershipPriority(members[i], groupID), codexAPIMembershipPriority(members[j], groupID)
 		if a != b {
 			return a < b
@@ -40,6 +44,23 @@ func (s *OpenAIGatewayService) CodexAPIGroupAccounts(ctx context.Context, groupI
 		return members[i].ID < members[j].ID
 	})
 	return members, true, nil
+}
+
+// SplitCodexAPIBackups separates the Codex API accounts from their backups and
+// reports whether one of the backups can take a request.
+func SplitCodexAPIBackups(members []Account) ([]Account, bool) {
+	accounts := members
+	backup := false
+	for i := range members {
+		if members[i].IsCodexAPI() {
+			continue
+		}
+		if len(accounts) == len(members) {
+			accounts = members[:i]
+		}
+		backup = backup || members[i].IsSchedulable() && !members[i].IsQuotaExceeded()
+	}
+	return accounts, backup
 }
 
 func codexAPIMembershipPriority(account Account, groupID int64) int {
