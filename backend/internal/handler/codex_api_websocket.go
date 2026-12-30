@@ -39,7 +39,10 @@ func (c codexAPIWSFrameConn) WriteFrame(ctx context.Context, kind coderws.Messag
 
 func (c codexAPIWSFrameConn) Close() error { return c.conn.CloseNow() }
 
-func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *service.APIKey, subject middleware2.AuthSubject, account *service.Account, target string, start time.Time, releaseSlots func()) {
+// forwardCodexAPIWebSocket serves the socket through the account. With
+// canFailOver, a handshake the account refuses or cannot be reached for is
+// returned unanswered: the refusal and its decoded body, or the dial error.
+func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *service.APIKey, subject middleware2.AuthSubject, account *service.Account, target string, start time.Time, canFailOver bool, releaseSlots func()) (refusal *http.Response, refusalBody []byte, unreachable error) {
 	ctx := c.Request.Context()
 	maxIngress := 0
 	if h.cfg != nil {
@@ -59,10 +62,17 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
 		if response != nil && response.Body != nil {
 			defer func() { _ = response.Body.Close() }()
 			if response.StatusCode >= http.StatusBadRequest {
-				service.AppendCodexAPIUpstreamError(c, account, response.StatusCode, readCodexAPIErrorBody(ctx, response), "")
+				errorBody := readCodexAPIErrorBody(ctx, response)
+				if canFailOver && codexAPIRefused(response.StatusCode, errorBody) {
+					return response, errorBody, nil
+				}
+				service.AppendCodexAPIUpstreamError(c, account, response.StatusCode, errorBody, "")
 			}
 			_ = relayCodexAPIResponse(c, response)
 		} else if ctx.Err() == nil {
+			if canFailOver && codexAPIUnreachable(err) {
+				return nil, nil, err
+			}
 			service.AppendCodexAPIUpstreamError(c, account, 0, nil, err.Error())
 			h.errorResponse(c, http.StatusBadGateway, "api_error", "Codex API WebSocket connection failed")
 		}
@@ -254,4 +264,5 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
 			}
 		},
 	})
+	return
 }
