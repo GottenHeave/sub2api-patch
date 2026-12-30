@@ -5,11 +5,11 @@ Subject: [PATCH 30/30] feat: share sessions between tied Codex API accounts
 
 Accounts with equal group and account priority now divide Responses sessions among them, and a session keeps its account. Other endpoints and image generation stay with the account listed first. A Sign in with ChatGPT usage-limit error moves on to the next account like the other allowance errors.
 ---
- backend/internal/handler/codex_api_gateway.go | 15 +++++-
- .../handler/codex_api_gateway_test.go         | 28 +++++++++++
- backend/internal/service/codex_api_group.go   | 50 +++++++++++++++----
- .../internal/service/codex_api_group_test.go  | 23 +++++++++
- 4 files changed, 106 insertions(+), 10 deletions(-)
+ backend/internal/handler/codex_api_gateway.go | 15 ++++-
+ .../handler/codex_api_gateway_test.go         | 28 +++++++++
+ backend/internal/service/codex_api_group.go   | 57 +++++++++++++++----
+ .../internal/service/codex_api_group_test.go  | 33 +++++++++++
+ 4 files changed, 122 insertions(+), 11 deletions(-)
 
 diff --git a/backend/internal/handler/codex_api_gateway.go b/backend/internal/handler/codex_api_gateway.go
 index 1ca5c6ebd4a9ef08960cd2535e5f7c38b78c0417..331bea321c47be0499729b428a04c1063d794497 100644
@@ -80,7 +80,7 @@ index f0e6feb0a6697c7fe97a18fbd7d40dd7d5d83383..92d7734ef7e228348d79547536eb14c7
 +	}
 +}
 diff --git a/backend/internal/service/codex_api_group.go b/backend/internal/service/codex_api_group.go
-index 2e65fb5e96401d923fa32ecbb339d72343852681..db124ec8d05624c4950876a4cc0c49b80949a9ff 100644
+index 2e65fb5e96401d923fa32ecbb339d72343852681..20d17b7ecbf5b1a5e1eb69f07a102553c66ee947 100644
 --- a/backend/internal/service/codex_api_group.go
 +++ b/backend/internal/service/codex_api_group.go
 @@ -4,2 +4,4 @@ import (
@@ -102,7 +102,17 @@ index 2e65fb5e96401d923fa32ecbb339d72343852681..db124ec8d05624c4950876a4cc0c49b8
 -		a, b := priority(members[i]), priority(members[j])
 +		a, b := codexAPIMembershipPriority(members[i], groupID), codexAPIMembershipPriority(members[j], groupID)
  		if a != b {
-@@ -44 +38,39 @@ func (s *OpenAIGatewayService) CodexAPIGroupAccounts(ctx context.Context, groupI
+@@ -40,3 +34,8 @@ func (s *OpenAIGatewayService) CodexAPIGroupAccounts(ctx context.Context, groupI
+ 		}
+-		return members[i].Priority < members[j].Priority
++		if members[i].Priority != members[j].Priority {
++			return members[i].Priority < members[j].Priority
++		}
++		// The repository lists members in no fixed order; tied accounts must
++		// keep their places from one request to the next.
++		return members[i].ID < members[j].ID
+ 	})
+@@ -44 +43,39 @@ func (s *OpenAIGatewayService) CodexAPIGroupAccounts(ctx context.Context, groupI
  }
 +
 +func codexAPIMembershipPriority(account Account, groupID int64) int {
@@ -143,14 +153,14 @@ index 2e65fb5e96401d923fa32ecbb339d72343852681..db124ec8d05624c4950876a4cc0c49b8
 +	return append(spread, accounts[pick+1:]...)
 +}
 diff --git a/backend/internal/service/codex_api_group_test.go b/backend/internal/service/codex_api_group_test.go
-index 2a522038e0cb364cb9d7e3c6b5bad2b63096b849..892a9305add721131b734eca587314e70c323508 100644
+index 2a522038e0cb364cb9d7e3c6b5bad2b63096b849..84ee58297127c129b1bb10646e67d8c376f27576 100644
 --- a/backend/internal/service/codex_api_group_test.go
 +++ b/backend/internal/service/codex_api_group_test.go
 @@ -4,2 +4,3 @@ import (
  	"context"
 +	"fmt"
  	"testing"
-@@ -58 +59,23 @@ func TestCodexAPIGroupUsesMembershipPriority(t *testing.T) {
+@@ -58 +59,33 @@ func TestCodexAPIGroupUsesMembershipPriority(t *testing.T) {
  }
 +
 +func TestSpreadCodexAPIAccounts(t *testing.T) {
@@ -173,4 +183,14 @@ index 2a522038e0cb364cb9d7e3c6b5bad2b63096b849..892a9305add721131b734eca587314e7
 +	require.Equal(t, accounts, SpreadCodexAPIAccounts(accounts, 7, ""))
 +	alone := []Account{account(2, 1, true), account(4, 2, true)}
 +	require.Equal(t, alone, SpreadCodexAPIAccounts(alone, 7, "session-1"))
++}
++
++func TestCodexAPIGroupOrdersTiedMembersByID(t *testing.T) {
++	member := func(id int64) Account {
++		return Account{ID: id, Platform: PlatformOpenAI, Type: AccountTypeCodexAPI, Priority: 1, AccountGroups: []AccountGroup{{GroupID: 7, Priority: 1}}}
++	}
++	s := &OpenAIGatewayService{accountRepo: codexAPIGroupRepo{members: []Account{member(3), member(1), member(2)}}}
++	members, _, err := s.CodexAPIGroupAccounts(context.Background(), 7)
++	require.NoError(t, err)
++	require.Equal(t, []int64{1, 2, 3}, []int64{members[0].ID, members[1].ID, members[2].ID})
 +}
