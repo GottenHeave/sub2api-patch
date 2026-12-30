@@ -34,7 +34,8 @@ func TestCodexAPIGroupAccounts(t *testing.T) {
 		{"ordinary", []Account{ordinary}, false, false},
 		{"empty", nil, false, false},
 		{"disabled dedicated", []Account{dedicated}, true, false},
-		{"mixed", []Account{dedicated, ordinary}, true, true},
+		{"with a backup", []Account{dedicated, ordinary}, true, false},
+		{"mixed", []Account{dedicated, {Platform: PlatformOpenAI, Type: AccountTypeOAuth}}, true, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			s := &OpenAIGatewayService{accountRepo: codexAPIGroupRepo{members: test.members}}
@@ -47,6 +48,23 @@ func TestCodexAPIGroupAccounts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCodexAPIGroupPutsBackupsLast(t *testing.T) {
+	backup := Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}
+	codex := Account{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeCodexAPI, Priority: 10}
+	s := &OpenAIGatewayService{accountRepo: codexAPIGroupRepo{members: []Account{backup, codex}}}
+	members, _, err := s.CodexAPIGroupAccounts(context.Background(), 7)
+	require.NoError(t, err)
+
+	accounts, usable := SplitCodexAPIBackups(members)
+
+	require.True(t, usable)
+	require.Len(t, accounts, 1)
+	require.Equal(t, codex.ID, accounts[0].ID)
+	backup.Schedulable = false
+	_, usable = SplitCodexAPIBackups([]Account{codex, backup})
+	require.False(t, usable)
 }
 
 func TestCodexAPIGroupUsesMembershipPriority(t *testing.T) {
