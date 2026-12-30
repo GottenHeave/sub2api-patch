@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ovler <44089074+Ovler-Young@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:15:23 +0000
+Subject: [PATCH 35/35] feat: show a stored Codex API quota estimate when the
+ gateway cannot read it
+
+---
+ .../service/account_usage_codex_api.go        | 22 ++++++++++++++++++-
+ .../service/account_usage_codex_api_test.go   | 21 ++++++++++++++++++
+ 2 files changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/backend/internal/service/account_usage_codex_api.go b/backend/internal/service/account_usage_codex_api.go
+index 8ede45d3ef6ed9d7f5f9128c5b86c4f707e4112f..f638ca805d17090d30fad58b4ee09d1c7031b472 100644
+--- a/backend/internal/service/account_usage_codex_api.go
++++ b/backend/internal/service/account_usage_codex_api.go
+@@ -17,3 +17,5 @@ func (s *AccountUsageService) getCodexAPIUsage(ctx context.Context, account *Acc
+ 	if err != nil {
+-		return nil, err
++		if payload = codexAPIQuotaEstimate(account); payload == nil {
++			return nil, err
++		}
+ 	}
+@@ -27,2 +29,20 @@ func (s *AccountUsageService) getCodexAPIUsage(ctx context.Context, account *Acc
+ 
++// codexAPIQuotaEstimate is the quota an outside job stored for an account whose
++// gateway cannot read it (no Codex login), in the shape of the gateway's answer.
++func codexAPIQuotaEstimate(account *Account) *OpenAIQuotaUsage {
++	data, err := json.Marshal(account.Extra["codex_api_quota_estimate"])
++	if err != nil {
++		return nil
++	}
++	var estimate OpenAIQuotaUsage
++	if err := json.Unmarshal(data, &estimate); err != nil || estimate.FetchedAt == 0 {
++		return nil
++	}
++	return &OpenAIQuotaUsage{
++		RateLimit:            estimate.RateLimit,
++		AdditionalRateLimits: estimate.AdditionalRateLimits,
++		FetchedAt:            estimate.FetchedAt,
++	}
++}
++
+ const codexResetCreditsPath = "/backend-api/wham/rate-limit-reset-credits"
+diff --git a/backend/internal/service/account_usage_codex_api_test.go b/backend/internal/service/account_usage_codex_api_test.go
+index a8b80be1ecefdf6cb3a621705fe48e025912f66c..d845815111f7ff88a61b60765aa83cc6c2593ba1 100644
+--- a/backend/internal/service/account_usage_codex_api_test.go
++++ b/backend/internal/service/account_usage_codex_api_test.go
+@@ -6,2 +6,3 @@ import (
+ 	"errors"
++	"io"
+ 	"net/http"
+@@ -184 +185,21 @@ func TestAccountUsageCodexAPIMissingWindows(t *testing.T) {
+ }
++
++func TestAccountUsageCodexAPIShowsStoredEstimate(t *testing.T) {
++	account := newCodexModelsAPIKeyTestAccount("https://gateway.example/v1")
++	account.Type = AccountTypeCodexAPI
++	account.Extra = map[string]any{"codex_api_quota_estimate": map[string]any{
++		"fetched_at": float64(1793966400),
++		"additional_rate_limits": []any{map[string]any{
++			"limit_name": "estimate",
++			"rate_limit": map[string]any{"primary_window": map[string]any{"used_percent": float64(19), "limit_window_seconds": float64(18000)}},
++		}},
++	}}
++	gateway := newCodexModelsAPIKeyTestService(&codexModelsHTTPUpstreamStub{do: func(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
++		return &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader("{}"))}, nil
++	}})
++	svc := ProvideAccountUsageService(codexAPIConnectionTestRepository{account: account}, nil, nil, nil, nil, nil, nil, nil, NewUsageCache(), nil, nil, gateway, nil)
++	usage, err := svc.GetUsage(t.Context(), account.ID)
++	require.NoError(t, err)
++	require.Equal(t, int64(1793966400), usage.CodexAPIQuota.FetchedAt)
++	require.Equal(t, float64(19), usage.CodexAPIQuota.AdditionalRateLimits[0].RateLimit.PrimaryWindow.UsedPercent)
++}

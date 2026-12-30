@@ -31,7 +31,7 @@ Row 23 was added on 2026-10-19 for connection-local large-request HTTP bridging.
 Row 24 was added on 2026-11-06 for Codex API subscription quota in account usage.
 Row 25 was added on 2026-11-17 as a temporary GPT-6.2 Sol/Astra import.
 Rows 28 and 29 were added on 2026-12-26.
-Rows 30 to 34 were added on 2026-12-30.
+Rows 30 to 35 were added on 2026-12-30.
 
 | Patch | Purpose | Affected scope | Files | Diff |
 | --- | --- | --- | ---: | ---: |
@@ -69,6 +69,7 @@ Rows 30 to 34 were added on 2026-12-30.
 | 32: Codex API failure attribution | Record upstream HTTP, handshake, stream and WebSocket turn failures in ops logs with the account, upstream status, error code and message; client bytes and billing are unchanged | Dedicated handlers, usage observer, HTTP bridge and tests | 7 | +510 / -60 |
 | 33: Codex API request queue | Wait for a user slot and then for the first usable account with a free slot, with upstream's queue limits, instead of refusing at once; count buffered request bytes once | Dedicated handler, slot polling helper and tests | 6 | +408 / -69 |
 | 34: Codex API backup accounts | Let OpenAI API key accounts join a Codex API group and serve through ordinary routing only when no Codex API account can: none usable, all refused (no allowance, login rejected), unreachable, or the request queue gave up | Group membership rule and ordering, dedicated handlers and tests | 10 | +373 / -50 |
+| 35: Codex API quota estimate | When a gateway cannot read `wham/usage` (no Codex login), show the estimate an outside job stored in the account's `extra.codex_api_quota_estimate` | Account usage service and test | 2 | +42 / -1 |
 
 ## Behavior boundaries
 
