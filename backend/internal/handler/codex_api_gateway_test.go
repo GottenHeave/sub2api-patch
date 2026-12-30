@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -522,6 +524,9 @@ type codexAPIFailoverFixture struct {
 	accounts  []service.Account
 	usage     chan *service.UsageLog
 	resources service.GatewayCache
+	// backup holds the bodies that reached ordinary routing.
+	backup   [][]byte
+	onBackup func(*gin.Context)
 }
 
 func newCodexAPIFailoverFixture(accountIDs ...int64) *codexAPIFailoverFixture {
@@ -633,6 +638,7 @@ func (f *codexAPIFailoverFixture) router(t *testing.T) *gin.Engine {
 	cfg.Default.RateMultiplier = 1
 	cfg.Gateway.Scheduling.FallbackWaitTimeout = 30 * time.Second
 	cfg.Gateway.Scheduling.FallbackMaxWaiting = 100
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	group := &service.Group{ID: 7, Platform: service.PlatformOpenAI, RateMultiplier: 1}
 	repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{group.ID: f.accounts}}
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
@@ -646,7 +652,15 @@ func (f *codexAPIFailoverFixture) router(t *testing.T) *gin.Engine {
 		router.Any(path, func(c *gin.Context) {
 			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 1, GroupID: &group.ID, Group: group, User: &service.User{ID: 1}})
 			c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 1, Concurrency: 1})
-		}, h.CodexAPIDispatch)
+		}, h.CodexAPIDispatch, func(c *gin.Context) {
+			body, err := io.ReadAll(c.Request.Body)
+			require.NoError(t, err)
+			f.backup = append(f.backup, body)
+			if f.onBackup != nil {
+				f.onBackup(c)
+			}
+			c.Status(http.StatusAccepted)
+		})
 	}
 	return router
 }
@@ -796,7 +810,7 @@ func TestCodexAPIOtherOutcomesStayOnFirstAccount(t *testing.T) {
 	}{
 		{name: "ordinary rate limit", reply: codexAPIReply{status: http.StatusTooManyRequests, body: `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"not usage_limit_reached"}}`}},
 		{name: "429 too long to classify", reply: codexAPIReply{status: http.StatusTooManyRequests, body: long}},
-		{name: "unauthorized", reply: codexAPIReply{status: http.StatusUnauthorized, body: codexAPIUsageLimitBody}},
+		{name: "payment required for another reason", reply: codexAPIReply{status: http.StatusPaymentRequired, body: `{"detail":{"code":"other"}}`}},
 		{name: "server error", reply: codexAPIReply{status: http.StatusServiceUnavailable, body: codexAPIUsageLimitBody}},
 		{name: "transport error", reply: codexAPIReply{err: errors.New("connection reset")}},
 		{name: "allowance error inside a stream", reply: codexAPIReply{status: http.StatusOK, header: http.Header{"Content-Type": {"text/event-stream"}}, body: "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"usage_limit_reached\"}}}\n\n"}},
@@ -885,4 +899,149 @@ func TestCodexAPITiedAccountsShareSessions(t *testing.T) {
 			require.Equal(t, fmt.Sprintf("acquire %d", test.account), f.events[0])
 		})
 	}
+}
+
+var codexAPIBackupAccount = service.Account{ID: 9, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true}
+
+func TestCodexAPIBackupTakesOverWhenNoAccountCanServe(t *testing.T) {
+	refusal := codexAPIReply{status: http.StatusTooManyRequests, body: codexAPIUsageLimitBody}
+	completed := codexAPIReply{status: http.StatusOK, body: "{}"}
+	for _, test := range []struct {
+		name      string
+		configure func(*codexAPIFailoverFixture)
+		takesOver bool
+		recorded  []int64
+	}{
+		{"both used up", func(f *codexAPIFailoverFixture) { f.replies[1], f.replies[2] = refusal, refusal }, true, []int64{1, 2}},
+		{"queue is full", func(f *codexAPIFailoverFixture) { f.full[1], f.full[2], f.queueFull = true, true, true }, true, nil},
+		{"both off", func(f *codexAPIFailoverFixture) { f.accounts[0].Schedulable, f.accounts[1].Schedulable = false, false }, true, nil},
+		{"logins rejected", func(f *codexAPIFailoverFixture) {
+			f.replies[1] = codexAPIReply{status: http.StatusUnauthorized, body: "denied"}
+			f.replies[2] = codexAPIReply{status: http.StatusPaymentRequired, body: `{"detail":{"code":"deactivated_workspace"}}`}
+		}, true, []int64{1, 2}},
+		{"gateways unreachable", func(f *codexAPIFailoverFixture) {
+			down := codexAPIReply{err: &net.OpError{Op: "dial", Err: errors.New("no such host")}}
+			f.replies[1], f.replies[2] = down, down
+		}, true, nil},
+		{"one account can serve", func(f *codexAPIFailoverFixture) { f.replies[1], f.replies[2] = refusal, completed }, false, []int64{1}},
+		{"backup off", func(f *codexAPIFailoverFixture) {
+			f.full[1], f.full[2], f.queueFull = true, true, true
+			f.accounts[2].Schedulable = false
+		}, false, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newCodexAPIFailoverFixture(1, 2)
+			f.accounts = append(f.accounts, codexAPIBackupAccount)
+			test.configure(f)
+			const body = `{"model":"gpt-5.1","input":"hello"}`
+
+			writer, rows := f.serve(t, newCodexAPIResponsesRequest(body))
+
+			if test.takesOver {
+				require.Equal(t, http.StatusAccepted, writer.Code)
+				require.Equal(t, [][]byte{[]byte(body)}, f.backup)
+			} else {
+				require.Empty(t, f.backup)
+			}
+			var recorded []int64
+			for _, row := range rows {
+				if row.StatusCode == http.StatusOK {
+					recorded = append(recorded, *row.AccountID)
+				}
+			}
+			require.Equal(t, test.recorded, recorded)
+		})
+	}
+}
+
+func TestCodexAPIBusyAccountsAreWaitedForBeforeTheBackup(t *testing.T) {
+	for _, freed := range []bool{true, false} {
+		f := newCodexAPIFailoverFixture(1)
+		f.accounts = append(f.accounts, codexAPIBackupAccount)
+		f.replies[1] = codexAPIReply{status: http.StatusOK, body: "{}"}
+		router := f.router(t)
+		synctest.Test(t, func(t *testing.T) {
+			wait := time.Minute
+			if freed {
+				wait = 5 * time.Second
+			}
+			f.freeAt[1] = time.Now().Add(wait)
+			writer, _ := f.serveOn(t, router, newCodexAPIResponsesRequest(`{"model":"gpt-5.1"}`))
+
+			if freed {
+				require.Equal(t, http.StatusOK, writer.Code)
+				require.Empty(t, f.backup)
+			} else {
+				require.Equal(t, http.StatusAccepted, writer.Code)
+				require.Len(t, f.backup, 1)
+			}
+		})
+	}
+}
+
+func TestCodexAPIBackupDoesNotTakeABoundRequest(t *testing.T) {
+	f := newCodexAPIFailoverFixture(1)
+	f.accounts = append(f.accounts, codexAPIBackupAccount)
+	f.resources = codexAPIBoundResourceCache{accountID: 1}
+	f.full[1], f.queueFull = true, true
+
+	writer, _ := f.serve(t, newCodexAPIResponsesRequest(`{"model":"gpt-5.1","previous_response_id":"resp_1"}`))
+
+	require.Equal(t, http.StatusServiceUnavailable, writer.Code)
+	require.Empty(t, f.backup)
+}
+
+func TestCodexAPIBackupRoute(t *testing.T) {
+	for _, path := range []string{"/v1/responses", "/responses/compact", "/backend-api/codex/responses", "/v1/alpha/search", "/images/edits"} {
+		require.True(t, codexAPIBackupRoute(path), path)
+	}
+	for _, path := range []string{"/codex/responses", "/v1/files", "/backend-api/codex/images/edits", "/backend-api/codex/memories/trace_summarize", "/v1/realtime/calls"} {
+		require.False(t, codexAPIBackupRoute(path), path)
+	}
+}
+
+func TestCodexAPIWebSocketRefusedHandshakeReachesBackup(t *testing.T) {
+	var handshakes atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		handshakes.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(codexAPIUsageLimitBody))
+	}))
+	defer upstream.Close()
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+	for _, baseURL := range []string{upstream.URL, closed.URL} {
+		f := newCodexAPIFailoverFixture(1)
+		f.accounts[0].Credentials["base_url"] = baseURL
+		f.accounts = append(f.accounts, codexAPIBackupAccount)
+		request := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+		request.Header.Set("Connection", "Upgrade")
+		request.Header.Set("Upgrade", "websocket")
+
+		writer, _ := f.serve(t, request)
+
+		require.Equal(t, http.StatusAccepted, writer.Code, baseURL)
+		require.Equal(t, []string{"acquire 1", "release 1"}, f.events)
+	}
+	require.EqualValues(t, 1, handshakes.Load())
+}
+
+func TestCodexAPIBackupIsNotChargedTwiceForTheBody(t *testing.T) {
+	f := newCodexAPIFailoverFixture(1)
+	f.accounts = append(f.accounts, codexAPIBackupAccount)
+	f.accounts[0].Schedulable = false
+	const body = `{"model":"gpt-5.1"}`
+	request := newCodexAPIResponsesRequest(body)
+	ctx, release := pkghttputil.WithRequestBodyMemoryBudget(request.Context(), pkghttputil.NewBodyMemoryBudget(int64(len(body))))
+	defer release()
+	var backupErr error
+	router := f.router(t)
+	f.onBackup = func(c *gin.Context) {
+		backupErr = pkghttputil.ReserveRequestBodyMemory(c.Request.Context(), int64(len(body)))
+	}
+
+	writer, _ := f.serveOn(t, router, request.WithContext(ctx))
+
+	require.Equal(t, http.StatusAccepted, writer.Code)
+	require.NoError(t, backupErr, "the whole budget is free for ordinary routing")
 }
