@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sub2api-patch automation <actions@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 10:01:57 +0000
+Subject: [PATCH 40/40] feat: retry Codex API requests an ineligible Sign in
+ with ChatGPT account refuses
+
+---
+ backend/internal/handler/codex_api_gateway.go    |  3 +++
+ .../internal/handler/codex_api_gateway_test.go   | 16 ++++++++++++++++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/backend/internal/handler/codex_api_gateway.go b/backend/internal/handler/codex_api_gateway.go
+index ed483e5fa6d713a0697d758ab7720207b86e8549..f8ab0e7e2548e9904b2cc617b4fc84687df9c44c 100644
+--- a/backend/internal/handler/codex_api_gateway.go
++++ b/backend/internal/handler/codex_api_gateway.go
+@@ -588,2 +588,5 @@ func codexAPIRefused(status int, body []byte) bool {
+ 		fields, codes = []string{"detail.code", "error.code"}, []string{"deactivated_workspace"}
++	case http.StatusForbidden:
++		// Sign in with ChatGPT, when the account may not be used this way.
++		fields, codes = []string{"error.code"}, []string{"subscription_sharing_user_not_eligible"}
+ 	case http.StatusTooManyRequests:
+diff --git a/backend/internal/handler/codex_api_gateway_test.go b/backend/internal/handler/codex_api_gateway_test.go
+index c5eadc6bcb8d22067385fb479e53ef1c4d0bf76d..e323d8d6eb6aef6062809c05a2ced4770aa006f5 100644
+--- a/backend/internal/handler/codex_api_gateway_test.go
++++ b/backend/internal/handler/codex_api_gateway_test.go
+@@ -770,2 +770,17 @@ func TestCodexAPIAllowanceErrorFailsOverToNextUsableAccount(t *testing.T) {
+ 
++func TestCodexAPIIneligibleAccountFailsOverToNextAccount(t *testing.T) {
++	f := newCodexAPIFailoverFixture(1, 2)
++	f.replies[1] = codexAPIReply{status: http.StatusForbidden, body: `{"error":{"code":"subscription_sharing_user_not_eligible","message":"The ChatGPT user is not eligible for subscription sharing.","type":"invalid_request_error"}}`}
++	f.replies[2] = codexAPIQueueReply()
++
++	writer, rows := f.serve(t, newCodexAPIResponsesRequest(codexAPIQueueStream))
++
++	require.Equal(t, http.StatusOK, writer.Code)
++	require.Equal(t, codexAPIQueueCompleted, writer.Body.String())
++	require.Equal(t, []string{"acquire 1", "send 1", "close 1", "release 1", "acquire 2", "send 2", "close 2", "release 2"}, f.events)
++	require.Len(t, rows, 1)
++	require.EqualValues(t, 1, *rows[0].AccountID)
++	require.Equal(t, http.StatusForbidden, *rows[0].UpstreamStatusCode)
++}
++
+ func TestCodexAPIAllowanceErrorWithoutServingAccount(t *testing.T) {
+@@ -829,2 +844,3 @@ func TestCodexAPIOtherOutcomesStayOnFirstAccount(t *testing.T) {
+ 		{name: "payment required for another reason", reply: codexAPIReply{status: http.StatusPaymentRequired, body: `{"detail":{"code":"other"}}`}},
++		{name: "forbidden for another reason", reply: codexAPIReply{status: http.StatusForbidden, body: `{"error":{"type":"invalid_request_error","code":"other","message":"Forbidden"}}`}},
+ 		{name: "server error", reply: codexAPIReply{status: http.StatusServiceUnavailable, body: codexAPIUsageLimitBody}},
