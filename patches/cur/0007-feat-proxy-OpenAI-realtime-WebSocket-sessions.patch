@@ -704,6 +704,14 @@ index a34dc543d957ccfe7c5da8f9f12f3d4d133edbb5..7bf48ceefb1bf9e9fc7a05dea822a0a1
 +	OpenAIUpstreamTransportRealtimeWebsocket    OpenAIUpstreamTransport = "realtime_websocket"
 +	OpenAIUpstreamTransportRealtimeSideband     OpenAIUpstreamTransport = "realtime_sideband"
  	OpenAIUpstreamTransportHTTPSSE              OpenAIUpstreamTransport = "http_sse"
+diff --git a/backend/internal/service/openai_ws_ingress_dial_failover_test.go b/backend/internal/service/openai_ws_ingress_dial_failover_test.go
+index 8a424ee7aa9b349cfa12fb91c7bbf42f6bb0ce19..1331a3a8f11c2b2e8460457b9b0bcb8e785305ca 100644
+--- a/backend/internal/service/openai_ws_ingress_dial_failover_test.go
++++ b/backend/internal/service/openai_ws_ingress_dial_failover_test.go
+@@ -409,2 +409,3 @@ func TestProxyResponsesWebSocketV2Passthrough_DialFailureTriggersFailover(t *tes
+ 		OpenAIWSProtocolDecision{Transport: OpenAIUpstreamTransportResponsesWebsocketV2, Reason: "ws_v2_mode_passthrough"},
++		"/v1/responses", "",
+ 	)
 diff --git a/backend/internal/service/openai_ws_v2/passthrough_relay.go b/backend/internal/service/openai_ws_v2/passthrough_relay.go
 index 3c6bd076dcef463896d7f8b2d42b045e06f25b49..624c71245f50b403d6b941395c3bc5cba5fbe70b 100644
 --- a/backend/internal/service/openai_ws_v2/passthrough_relay.go
