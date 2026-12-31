@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sub2api-patch automation <actions@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 10:29:30 +0000
+Subject: [PATCH 41/41] fix: still ask the other accounts when one asked again
+ fails
+
+---
+ backend/internal/handler/codex_api_gateway.go |  9 ++--
+ .../codex_api_safety_buffering_test.go        | 44 +++++++++++++++++--
+ 2 files changed, 46 insertions(+), 7 deletions(-)
+
+diff --git a/backend/internal/handler/codex_api_gateway.go b/backend/internal/handler/codex_api_gateway.go
+index f8ab0e7e2548e9904b2cc617b4fc84687df9c44c..beda1524bc59f82e6b7f6c18099060201b054f20 100644
+--- a/backend/internal/handler/codex_api_gateway.go
++++ b/backend/internal/handler/codex_api_gateway.go
+@@ -291,2 +291,4 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 	askedAgain := false
++	// Whether an error of the account just tried still leaves one to ask.
++	another := func() bool { return len(unnamed) > 0 || askedAgain && len(candidates) > 1 }
+ 	for {
+@@ -307,3 +309,4 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 			if len(unnamed) > 0 {
+-				candidates = nil
++				// The busy ones are waited for after those that answered.
++				unnamed, candidates = append(unnamed, candidates...), nil
+ 				continue
+@@ -362,3 +365,3 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 			service.AppendCodexAPIUpstreamError(c, candidate, 0, nil, err.Error())
+-			if len(unnamed) > 0 {
++			if another() {
+ 				release()
+@@ -397,3 +400,3 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 		// still gets one.
+-		if len(unnamed) > 0 && response.StatusCode >= http.StatusBadRequest {
++		if another() && response.StatusCode >= http.StatusBadRequest {
+ 			service.AppendCodexAPIUpstreamError(c, candidate, response.StatusCode, errorBody, "")
+diff --git a/backend/internal/handler/codex_api_safety_buffering_test.go b/backend/internal/handler/codex_api_safety_buffering_test.go
+index ee180515a056996c8e82a80b24168e22cf5e5406..40dfa564f2c0d3da6ba9e48d67f349f682e3569f 100644
+--- a/backend/internal/handler/codex_api_safety_buffering_test.go
++++ b/backend/internal/handler/codex_api_safety_buffering_test.go
+@@ -176,5 +176,7 @@ func TestCodexAPIDropsAnswersWithoutFasterModel(t *testing.T) {
+ 		setup   func(*codexAPIFailoverFixture)
+-		answer  string
+-		sent    []string
+-		dropped []bool
++		// accounts is 1 and 2 unless a case needs others.
++		accounts []int64
++		answer   string
++		sent     []string
++		dropped  []bool
+ 	}{
+@@ -193,2 +195,32 @@ func TestCodexAPIDropsAnswersWithoutFasterModel(t *testing.T) {
+ 			answer: "1", sent: []string{"send 1", "send 1"}, dropped: []bool{true, false}},
++		{name: "asked again, one fails", replies: map[int64]codexAPIReply{1: codexAPIUnnamedReply("1"), 2: codexAPIUnnamedReply("2"), 3: refused},
++			setup: func(f *codexAPIFailoverFixture) {
++				f.onSend = func(id int64) {
++					if id == 3 {
++						f.replies[1] = failed
++					}
++				}
++			},
++			accounts: []int64{1, 2, 3}, answer: "2", sent: []string{"send 1", "send 2", "send 3", "send 1", "send 2"}, dropped: []bool{true, true, false}},
++		{name: "asked again, one breaks off", replies: map[int64]codexAPIReply{1: codexAPIUnnamedReply("1"), 2: codexAPIUnnamedReply("2"), 3: refused},
++			setup: func(f *codexAPIFailoverFixture) {
++				f.onSend = func(id int64) {
++					if id == 3 {
++						f.replies[1] = codexAPIReply{err: errors.New("reset")}
++					}
++				}
++			},
++			accounts: []int64{1, 2, 3}, answer: "2", sent: []string{"send 1", "send 2", "send 3", "send 1", "send 2"}, dropped: []bool{true, true, false}},
++		{name: "asked again refuses, the busy one is still asked", replies: map[int64]codexAPIReply{1: codexAPIUnnamedReply("1"), 2: codexAPINamedReply("2")},
++			setup: func(f *codexAPIFailoverFixture) {
++				f.full[2] = true
++				sends := 0
++				f.onSend = func(id int64) {
++					if sends++; sends == 2 {
++						f.replies[1] = refused
++						delete(f.full, 2)
++					}
++				}
++			},
++			answer: "2", sent: []string{"send 1", "send 1", "send 2"}, dropped: []bool{true, false}},
+ 		{name: "faster model itself", body: `{"model":"gpt-6-luna","stream":true}`, replies: map[int64]codexAPIReply{1: codexAPIUnnamedReply("1")},
+@@ -206,3 +238,7 @@ func TestCodexAPIDropsAnswersWithoutFasterModel(t *testing.T) {
+ 		t.Run(test.name, func(t *testing.T) {
+-			f := newCodexAPIFailoverFixture(1, 2)
++			accounts := test.accounts
++			if accounts == nil {
++				accounts = []int64{1, 2}
++			}
++			f := newCodexAPIFailoverFixture(accounts...)
+ 			f.settings = codexAPIDropSettings{}
