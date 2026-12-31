@@ -223,10 +223,10 @@ func newCodexAPITimingFixture(t *testing.T, baseURL string, upstream service.HTT
 // The account always has a concurrency limit of 1.
 func newCodexAPISlotFixture(t *testing.T, baseURL string, upstream service.HTTPUpstream, slots service.ConcurrencyCache, userLimit int, configure ...func(*config.Config)) (*gin.Engine, <-chan *service.UsageLog) {
 	t.Helper()
-	return newCodexAPIOpsFixture(t, nil, baseURL, upstream, slots, userLimit, configure...)
+	return newCodexAPIOpsFixture(t, nil, nil, 1, baseURL, upstream, slots, userLimit, configure...)
 }
 
-func newCodexAPIOpsFixture(t *testing.T, opsRepo service.OpsRepository, baseURL string, upstream service.HTTPUpstream, slots service.ConcurrencyCache, userLimit int, configure ...func(*config.Config)) (*gin.Engine, <-chan *service.UsageLog) {
+func newCodexAPIOpsFixture(t *testing.T, opsRepo service.OpsRepository, settings service.SettingRepository, accountCount int, baseURL string, upstream service.HTTPUpstream, slots service.ConcurrencyCache, userLimit int, configure ...func(*config.Config)) (*gin.Engine, <-chan *service.UsageLog) {
 	t.Helper()
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Default.RateMultiplier = 1
@@ -236,12 +236,18 @@ func newCodexAPIOpsFixture(t *testing.T, opsRepo service.OpsRepository, baseURL 
 	}
 	account := service.Account{ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeCodexAPI, Status: service.StatusActive, Schedulable: true, Concurrency: 1, Credentials: map[string]any{"base_url": baseURL, "api_key": "test-key"}}
 	group := &service.Group{ID: 1, Platform: service.PlatformOpenAI, RateMultiplier: 1}
-	repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{group.ID: {account}}}
+	accounts := []service.Account{account}
+	for id := account.ID + 1; len(accounts) < accountCount; id++ {
+		next := account
+		next.ID, next.Priority = id, int(id)
+		accounts = append(accounts, next)
+	}
+	repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{group.ID: accounts}}
 	usage := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 4)}
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
 	gateway := service.NewOpenAIGatewayService(repo, usage, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
-	ops := service.NewOpsService(opsRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	ops := service.NewOpsService(opsRepo, settings, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	h := &OpenAIGatewayHandler{cfg: cfg, gatewayService: gateway, billingCacheService: billing, opsService: ops, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(slots), SSEPingFormatComment, 0)}
 	router := gin.New()
 	router.Use(OpsErrorLoggerMiddleware(ops))
@@ -532,6 +538,7 @@ type codexAPIFailoverFixture struct {
 	usage     chan *service.UsageLog
 	resources service.GatewayCache
 	answers   *codexAPIAnswerStore
+	settings  service.SettingRepository
 	// backup holds the bodies that reached ordinary routing.
 	backup   [][]byte
 	onBackup func(*gin.Context)
@@ -653,7 +660,7 @@ func (f *codexAPIFailoverFixture) router(t *testing.T) *gin.Engine {
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
 	gateway := service.NewOpenAIGatewayService(repo, &openAIWSUsageHandlerUsageLogRepoStub{created: f.usage}, nil, nil, nil, nil, f.resources, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, codexAPIFailoverUpstream{f: f}, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
-	ops := service.NewOpsService(f.answers, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	ops := service.NewOpsService(f.answers, f.settings, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	h := &OpenAIGatewayHandler{cfg: cfg, gatewayService: gateway, billingCacheService: billing, opsService: ops, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(f), SSEPingFormatComment, 0)}
 	router := gin.New()
 	router.Use(OpsErrorLoggerMiddleware(ops))

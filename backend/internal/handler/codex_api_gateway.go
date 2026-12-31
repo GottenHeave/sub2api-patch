@@ -285,12 +285,28 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 	drop := func(gone *service.Account) {
 		candidates = slices.DeleteFunc(candidates, func(a *service.Account) bool { return a == gone })
 	}
-	for len(candidates) > 0 {
+	// Accounts whose answer named no faster model and was not relayed. When no
+	// other account gives a better one, they are asked again and believed.
+	var unnamed []*service.Account
+	askedAgain := false
+	for {
+		if len(candidates) == 0 {
+			if len(unnamed) == 0 {
+				break
+			}
+			candidates, unnamed, askedAgain = unnamed, nil, true
+		}
 		waitStart = time.Now()
-		candidate, release, err := h.acquireCodexAPIAccountSlot(c, key, candidates)
+		// Another account is not waited for while one that answered is free to
+		// be asked again.
+		candidate, release, err := h.acquireCodexAPIAccountSlot(c, key, candidates, len(unnamed) == 0)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
+			}
+			if len(unnamed) > 0 {
+				candidates = nil
+				continue
 			}
 			// Not an account that refused the request before.
 			c.Set(opsAccountIDKey, int64(0))
@@ -320,7 +336,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 		var errorBody []byte
 		if webSocket {
 			var handshake *http.Response
-			handshake, errorBody, err = h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start, canFailOver, func() {
+			handshake, errorBody, err = h.forwardCodexAPIWebSocket(c, key, subject, candidate, target, start, canFailOver, len(candidates) > 1, func() {
 				release()
 				userRelease()
 			})
@@ -344,6 +360,11 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 				continue
 			}
 			service.AppendCodexAPIUpstreamError(c, candidate, 0, nil, err.Error())
+			if len(unnamed) > 0 {
+				release()
+				drop(candidate)
+				continue
+			}
 			h.errorResponse(c, http.StatusBadGateway, "api_error", "Codex API request failed")
 			return
 		}
@@ -367,17 +388,36 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 				break
 			}
 			drop(candidate)
-			if len(candidates) > 0 || backup {
+			if len(candidates) > 0 || len(unnamed) > 0 || backup {
 				h.enqueueCodexAPIFailoverOpsEntry(c, key, candidate.ID, target, requestModel, response.StatusCode, errorBody)
 			}
 			continue
 		}
-		account = candidate
+		// Whatever else goes wrong while looking for a better answer, the client
+		// still gets one.
+		if len(unnamed) > 0 && response.StatusCode >= http.StatusBadRequest {
+			service.AppendCodexAPIUpstreamError(c, candidate, response.StatusCode, errorBody, "")
+			closeResponse()
+			release()
+			drop(candidate)
+			continue
+		}
 		if !webSocket && response.StatusCode >= 200 && response.StatusCode < 300 && codexAPIAnswersModel(target) {
 			if fasterModel, known := service.CodexAPIFasterModel(response.Header); known {
-				h.recordCodexAPISafetyBuffering(c, candidate.ID, requestModel, "http", fasterModel, false)
+				// Without another account to try, this answer is the one to give.
+				dropped := fasterModel == "" && canFailOver && !askedAgain && len(candidates) > 1 &&
+					h.opsService.DropCodexAPIAnswerWithoutFasterModel(ctx, requestModel)
+				h.recordCodexAPISafetyBuffering(c, candidate.ID, requestModel, "http", fasterModel, dropped)
+				if dropped {
+					closeResponse()
+					release()
+					unnamed = append(unnamed, candidate)
+					drop(candidate)
+					continue
+				}
 			}
 		}
+		account = candidate
 		if response.StatusCode >= http.StatusBadRequest {
 			service.AppendCodexAPIUpstreamError(c, account, response.StatusCode, errorBody, "")
 		}
@@ -454,10 +494,11 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 }
 
 // acquireCodexAPIAccountSlot takes a slot on the first candidate that has one.
-// When all are busy, an HTTP request waits with the limits of the other gateway
-// routes for whichever slot frees first. A WebSocket handshake does not wait:
-// it holds its slot only until it is connected and each turn then waits.
-func (h *OpenAIGatewayHandler) acquireCodexAPIAccountSlot(c *gin.Context, key *service.APIKey, candidates []*service.Account) (*service.Account, func(), error) {
+// When all are busy and mayWait is set, an HTTP request waits with the limits of
+// the other gateway routes for whichever slot frees first. A WebSocket handshake
+// does not wait: it holds its slot only until it is connected and each turn then
+// waits.
+func (h *OpenAIGatewayHandler) acquireCodexAPIAccountSlot(c *gin.Context, key *service.APIKey, candidates []*service.Account, mayWait bool) (*service.Account, func(), error) {
 	ctx := c.Request.Context()
 	var selected *service.Account
 	acquire := func(ctx context.Context) (*service.AcquireResult, error) {
@@ -480,7 +521,7 @@ func (h *OpenAIGatewayHandler) acquireCodexAPIAccountSlot(c *gin.Context, key *s
 	if result.Acquired {
 		return selected, result.ReleaseFunc, nil
 	}
-	if service.CodexAPIWebSocketRequest(c.Request) {
+	if !mayWait || service.CodexAPIWebSocketRequest(c.Request) {
 		return nil, nil, &ConcurrencyError{SlotType: "account"}
 	}
 	// The queue is counted on the account that is first in line.
