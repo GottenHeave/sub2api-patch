@@ -248,6 +248,9 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
 				return
 			}
 			lastBilledID = result.ResponseID
+			// Without its own id a turn is billed under the connection's request
+			// id, which every turn on the socket shares.
+			result.RequestID = result.ResponseID
 			result.UpstreamTerminalEvent = gjson.GetBytes(payload, "type").String()
 			result.Model = result.UpstreamResponseModel
 			turnStart := start
