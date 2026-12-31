@@ -13,6 +13,7 @@ import (
 
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
@@ -42,7 +43,8 @@ func (c codexAPIWSFrameConn) Close() error { return c.conn.CloseNow() }
 // forwardCodexAPIWebSocket serves the socket through the account. With
 // canFailOver, a handshake the account refuses or cannot be reached for is
 // returned unanswered: the refusal and its decoded body, or the dial error.
-func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *service.APIKey, subject middleware2.AuthSubject, account *service.Account, target string, start time.Time, canFailOver bool, releaseSlots func()) (refusal *http.Response, refusalBody []byte, unreachable error) {
+// othersAvailable says that another account could take a turn over.
+func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *service.APIKey, subject middleware2.AuthSubject, account *service.Account, target string, start time.Time, canFailOver, othersAvailable bool, releaseSlots func()) (refusal *http.Response, refusalBody []byte, unreachable error) {
 	ctx := c.Request.Context()
 	maxIngress := 0
 	if h.cfg != nil {
@@ -133,13 +135,16 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
 	// The turn whose answer has not said yet whether it names a faster model.
 	var turnMu sync.Mutex
 	turnModel := ""
+	// What the metadata of the open turn said, until its response starts. A
+	// refused turn gets metadata too, but never a response.
+	var turnNamed *string
 	startTurn := func(frame []byte) {
 		if !answers || gjson.GetBytes(frame, "type").String() != "response.create" {
 			return
 		}
 		turnMu.Lock()
 		defer turnMu.Unlock()
-		turnModel = gjson.GetBytes(frame, "model").String()
+		turnModel, turnNamed = gjson.GetBytes(frame, "model").String(), nil
 		// A warm-up generates nothing, so there is no answer to judge.
 		if generate := gjson.GetBytes(frame, "generate"); generate.Exists() && !generate.Bool() {
 			turnModel = ""
@@ -153,11 +158,36 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
 		turnModel = ""
 		return model
 	}
-	if bridge, ok := transport.(interface{ OnHTTPAnswer(func(http.Header)) }); ok && answers {
-		bridge.OnHTTPAnswer(func(header http.Header) {
-			if fasterModel, known := service.CodexAPIFasterModel(header); known {
-				h.recordCodexAPISafetyBuffering(recordContext, account.ID, takeTurn(), "ws_http", fasterModel, false)
+	// A turn is dropped by closing the socket with the code Codex answers by
+	// sending the turn again over HTTP, where another account can take it. Other
+	// clients would only lose their connection.
+	canDrop := canFailOver && othersAvailable && turnSlots != nil && openai.IsCodexOfficialClientRequest(c.Request.UserAgent())
+	sendOverHTTP := coderws.CloseError{Code: coderws.StatusMessageTooBig, Reason: "send this turn over HTTP"}
+	// dropTurn reports whether to drop the open turn's answer, which is possible
+	// only while the client has seen none of it, and records a dropped one.
+	dropTurn := func(transport, fasterModel string, unseen bool) bool {
+		turnMu.Lock()
+		model := turnModel
+		turnMu.Unlock()
+		if fasterModel != "" || !canDrop || !unseen || !turnSlots.alone() || !h.opsService.DropCodexAPIAnswerWithoutFasterModel(ctx, model) {
+			return false
+		}
+		h.recordCodexAPISafetyBuffering(recordContext, account.ID, takeTurn(), transport, fasterModel, true)
+		return true
+	}
+	if bridge, ok := transport.(interface {
+		OnHTTPAnswer(func(http.Header) error)
+	}); ok && answers {
+		bridge.OnHTTPAnswer(func(header http.Header) error {
+			fasterModel, known := service.CodexAPIFasterModel(header)
+			if !known {
+				return nil
 			}
+			if dropTurn("ws_http", fasterModel, true) {
+				return sendOverHTTP
+			}
+			h.recordCodexAPISafetyBuffering(recordContext, account.ID, takeTurn(), "ws_http", fasterModel, false)
+			return nil
 		})
 	}
 	refusals, _ := transport.(interface{ HTTPRefusal() (int, []byte) })
@@ -258,13 +288,32 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
 		OnTurnComplete: func(turn openaiwsv2.RelayTurnResult) {
 			completedTurn = turn
 		},
+		BeforeWriteClient: func(_ coderws.MessageType, payload []byte, wroteDownstream bool) error {
+			fasterModel, known := codexAPIMetadataFasterModel(payload)
+			if !known || !answers {
+				return nil
+			}
+			if dropTurn("ws", fasterModel, !wroteDownstream) {
+				return sendOverHTTP
+			}
+			turnMu.Lock()
+			turnNamed = &fasterModel
+			turnMu.Unlock()
+			return nil
+		},
 		BeforeClientWrite: func(_ coderws.MessageType, payload []byte) {
 			if turnSlots != nil {
 				turnSlots.observe(payload)
 			}
 			recordFailure(payload)
-			if fasterModel, known := codexAPIMetadataFasterModel(payload); known && answers {
-				h.recordCodexAPISafetyBuffering(recordContext, account.ID, takeTurn(), "ws", fasterModel, false)
+			if gjson.GetBytes(payload, "type").String() == "response.created" {
+				turnMu.Lock()
+				named := turnNamed
+				turnNamed = nil
+				turnMu.Unlock()
+				if named != nil {
+					h.recordCodexAPISafetyBuffering(recordContext, account.ID, takeTurn(), "ws", *named, false)
+				}
 			}
 			switch gjson.GetBytes(payload, "type").String() {
 			case "response.completed", "response.done", "response.incomplete":
