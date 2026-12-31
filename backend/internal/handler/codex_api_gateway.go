@@ -289,6 +289,8 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 	// other account gives a better one, they are asked again and believed.
 	var unnamed []*service.Account
 	askedAgain := false
+	// Whether an error of the account just tried still leaves one to ask.
+	another := func() bool { return len(unnamed) > 0 || askedAgain && len(candidates) > 1 }
 	for {
 		if len(candidates) == 0 {
 			if len(unnamed) == 0 {
@@ -305,7 +307,8 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 				return
 			}
 			if len(unnamed) > 0 {
-				candidates = nil
+				// The busy ones are waited for after those that answered.
+				unnamed, candidates = append(unnamed, candidates...), nil
 				continue
 			}
 			// Not an account that refused the request before.
@@ -360,7 +363,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 				continue
 			}
 			service.AppendCodexAPIUpstreamError(c, candidate, 0, nil, err.Error())
-			if len(unnamed) > 0 {
+			if another() {
 				release()
 				drop(candidate)
 				continue
@@ -395,7 +398,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 		}
 		// Whatever else goes wrong while looking for a better answer, the client
 		// still gets one.
-		if len(unnamed) > 0 && response.StatusCode >= http.StatusBadRequest {
+		if another() && response.StatusCode >= http.StatusBadRequest {
 			service.AppendCodexAPIUpstreamError(c, candidate, response.StatusCode, errorBody, "")
 			closeResponse()
 			release()
