@@ -1,0 +1,444 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sub2api-patch automation <actions@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 09:03:52 +0000
+Subject: [PATCH 38/38] feat: record the faster-model header of Codex API
+ answers
+
+---
+ backend/internal/handler/codex_api_gateway.go |   5 +
+ .../handler/codex_api_gateway_test.go         |  11 +-
+ .../handler/codex_api_safety_buffering.go     |  57 ++++++++
+ .../codex_api_safety_buffering_test.go        | 125 ++++++++++++++++++
+ .../internal/handler/codex_api_websocket.go   |  35 +++++
+ .../repository/codex_api_safety_buffering.go  |  19 +++
+ .../service/codex_api_safety_buffering.go     |  65 +++++++++
+ .../service/codex_api_websocket_bridge.go     |  10 ++
+ .../900_codex_api_safety_buffering.sql        |  17 +++
+ 9 files changed, 342 insertions(+), 2 deletions(-)
+
+diff --git a/backend/internal/handler/codex_api_gateway.go b/backend/internal/handler/codex_api_gateway.go
+index 6014d6cccfc447c985d47f76ef979c6aa28ab944..873deded6889fcb7157f24150ae6a061717c2496 100644
+--- a/backend/internal/handler/codex_api_gateway.go
++++ b/backend/internal/handler/codex_api_gateway.go
+@@ -375,2 +375,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
+ 		account = candidate
++		if !webSocket && response.StatusCode >= 200 && response.StatusCode < 300 && codexAPIAnswersModel(target) {
++			if fasterModel, known := service.CodexAPIFasterModel(response.Header); known {
++				h.recordCodexAPISafetyBuffering(c, candidate.ID, requestModel, "http", fasterModel, false)
++			}
++		}
+ 		if response.StatusCode >= http.StatusBadRequest {
+diff --git a/backend/internal/handler/codex_api_gateway_test.go b/backend/internal/handler/codex_api_gateway_test.go
+index 37f41e2d8e8c5e50441a93a41e676478e01cbe19..e4097fb415aeb810bd7914aac10ff02bd40301fe 100644
+--- a/backend/internal/handler/codex_api_gateway_test.go
++++ b/backend/internal/handler/codex_api_gateway_test.go
+@@ -225,2 +225,7 @@ func newCodexAPISlotFixture(t *testing.T, baseURL string, upstream service.HTTPU
+ 	t.Helper()
++	return newCodexAPIOpsFixture(t, nil, baseURL, upstream, slots, userLimit, configure...)
++}
++
++func newCodexAPIOpsFixture(t *testing.T, opsRepo service.OpsRepository, baseURL string, upstream service.HTTPUpstream, slots service.ConcurrencyCache, userLimit int, configure ...func(*config.Config)) (*gin.Engine, <-chan *service.UsageLog) {
++	t.Helper()
+ 	cfg := &config.Config{RunMode: config.RunModeSimple}
+@@ -238,3 +243,3 @@ func newCodexAPISlotFixture(t *testing.T, baseURL string, upstream service.HTTPU
+ 	gateway := service.NewOpenAIGatewayService(repo, usage, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
+-	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
++	ops := service.NewOpsService(opsRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+ 	h := &OpenAIGatewayHandler{cfg: cfg, gatewayService: gateway, billingCacheService: billing, opsService: ops, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(slots), SSEPingFormatComment, 0)}
+@@ -528,2 +533,3 @@ type codexAPIFailoverFixture struct {
+ 	resources service.GatewayCache
++	answers   *codexAPIAnswerStore
+ 	// backup holds the bodies that reached ordinary routing.
+@@ -541,2 +547,3 @@ func newCodexAPIFailoverFixture(accountIDs ...int64) *codexAPIFailoverFixture {
+ 		usage:                      make(chan *service.UsageLog, 4),
++		answers:                    &codexAPIAnswerStore{},
+ 	}
+@@ -648,3 +655,3 @@ func (f *codexAPIFailoverFixture) router(t *testing.T) *gin.Engine {
+ 	gateway := service.NewOpenAIGatewayService(repo, &openAIWSUsageHandlerUsageLogRepoStub{created: f.usage}, nil, nil, nil, nil, f.resources, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, codexAPIFailoverUpstream{f: f}, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
+-	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
++	ops := service.NewOpsService(f.answers, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+ 	h := &OpenAIGatewayHandler{cfg: cfg, gatewayService: gateway, billingCacheService: billing, opsService: ops, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(f), SSEPingFormatComment, 0)}
+diff --git a/backend/internal/handler/codex_api_safety_buffering.go b/backend/internal/handler/codex_api_safety_buffering.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..3699f9c6301597e1602104f57c5bf34d8a8676b2
+--- /dev/null
++++ b/backend/internal/handler/codex_api_safety_buffering.go
+@@ -0,0 +1,57 @@
++package handler
++
++import (
++	"context"
++	"strings"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++	"github.com/tidwall/gjson"
++)
++
++// codexAPIAnswersModel reports whether this endpoint returns a model's answer.
++// Compaction is left out: the upstream sends no Codex header with it.
++func codexAPIAnswersModel(target string) bool {
++	return strings.HasSuffix(target, "/responses")
++}
++
++// recordCodexAPISafetyBuffering stores whether an answer named a faster model.
++func (h *OpenAIGatewayHandler) recordCodexAPISafetyBuffering(c *gin.Context, accountID int64, model, transport, fasterModel string, dropped bool) {
++	if h.opsService == nil || model == "" {
++		return
++	}
++	ctx := c.Request.Context()
++	entry := service.CodexAPISafetyBuffering{
++		AccountID:   accountID,
++		Model:       model,
++		Transport:   transport,
++		FasterModel: fasterModel,
++		Expected:    service.CodexAPIFasterModelExpected(model),
++		Dropped:     dropped,
++	}
++	entry.RequestID, _ = ctx.Value(ctxkey.RequestID).(string)
++	h.submitUsageRecordTask(ctx, func(recordCtx context.Context) {
++		h.opsService.RecordCodexAPISafetyBuffering(recordCtx, entry)
++	})
++}
++
++// codexAPIMetadataFasterModel reads a codex.response.metadata event, which is
++// how a WebSocket turn gets the headers of its answer.
++func codexAPIMetadataFasterModel(payload []byte) (value string, known bool) {
++	if gjson.GetBytes(payload, "type").String() != "codex.response.metadata" {
++		return "", false
++	}
++	headers := gjson.GetBytes(payload, "headers")
++	if !headers.IsObject() {
++		return "", false
++	}
++	headers.ForEach(func(name, header gjson.Result) bool {
++		if !strings.EqualFold(name.String(), service.CodexAPIFasterModelHeader) {
++			return true
++		}
++		value = header.String()
++		return false
++	})
++	return value, true
++}
+diff --git a/backend/internal/handler/codex_api_safety_buffering_test.go b/backend/internal/handler/codex_api_safety_buffering_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..9804dda2787b3f66da70dd6edd7c1e32d79c0cbb
+--- /dev/null
++++ b/backend/internal/handler/codex_api_safety_buffering_test.go
+@@ -0,0 +1,125 @@
++package handler
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	coderws "github.com/coder/websocket"
++	"github.com/stretchr/testify/require"
++)
++
++type codexAPIAnswerStore struct {
++	service.OpsRepository
++	mu      sync.Mutex
++	entries []service.CodexAPISafetyBuffering
++}
++
++func (s *codexAPIAnswerStore) InsertCodexAPISafetyBuffering(_ context.Context, entry service.CodexAPISafetyBuffering) error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	entry.RequestID = ""
++	s.entries = append(s.entries, entry)
++	return nil
++}
++
++func (s *codexAPIAnswerStore) BatchInsertErrorLogs(context.Context, []*service.OpsInsertErrorLogInput) (int64, error) {
++	return 0, nil
++}
++
++func (s *codexAPIAnswerStore) recorded() []service.CodexAPISafetyBuffering {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return append([]service.CodexAPISafetyBuffering(nil), s.entries...)
++}
++
++func codexAPIAnswerReply(fasterModel string) codexAPIReply {
++	reply := codexAPIQueueReply()
++	if fasterModel != "" {
++		reply.header.Set(service.CodexAPIFasterModelHeader, fasterModel)
++	}
++	return reply
++}
++
++func TestCodexAPIRecordsWhetherAnAnswerNamesAFasterModel(t *testing.T) {
++	entry := func(model, fasterModel string, expected bool) []service.CodexAPISafetyBuffering {
++		return []service.CodexAPISafetyBuffering{{AccountID: 1, Model: model, Transport: "http", FasterModel: fasterModel, Expected: expected}}
++	}
++	withoutCodexHeaders := codexAPIAnswerReply("")
++	withoutCodexHeaders.header.Del("X-Codex-Turn-State")
++	for _, test := range []struct {
++		name  string
++		model string
++		reply codexAPIReply
++		want  []service.CodexAPISafetyBuffering
++	}{
++		{"named", "gpt-6.3-astra", codexAPIAnswerReply("gpt-6-luna"), entry("gpt-6.3-astra", "gpt-6-luna", true)},
++		{"missing", "gpt-6.3-astra", codexAPIAnswerReply(""), entry("gpt-6.3-astra", "", true)},
++		{"faster model itself", "gpt-6-luna", codexAPIAnswerReply(""), entry("gpt-6-luna", "", false)},
++		{"review model", "codex-auto-review", codexAPIAnswerReply(""), entry("codex-auto-review", "", false)},
++		{"no Codex header at all", "gpt-6.3-astra", withoutCodexHeaders, nil},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			f := newCodexAPIFailoverFixture(1)
++			f.replies[1] = test.reply
++			writer, _ := f.serve(t, newCodexAPIResponsesRequest(fmt.Sprintf(`{"model":%q,"stream":true}`, test.model)))
++			require.Equal(t, http.StatusOK, writer.Code)
++			require.Equal(t, test.want, f.answers.recorded())
++		})
++	}
++}
++
++func TestCodexAPIRecordsWebSocketTurnMetadata(t *testing.T) {
++	headers := []string{`{"X-Codex-Safety-Buffering-Faster-Model":"gpt-6-luna"}`, `{"x-models-etag":"1"}`}
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		conn, err := coderws.Accept(w, r, nil)
++		if err != nil {
++			t.Error(err)
++			return
++		}
++		defer func() { _ = conn.CloseNow() }()
++		for turn, header := range headers {
++			if _, _, err := conn.Read(r.Context()); err != nil {
++				return
++			}
++			for _, frame := range []string{
++				`{"type":"codex.response.metadata","headers":` + header + `}`,
++				fmt.Sprintf(`{"type":"response.created","response":{"id":"resp_%d"}}`, turn),
++				fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_%d","usage":{"input_tokens":1,"output_tokens":1}}}`, turn),
++			} {
++				if err := conn.Write(r.Context(), coderws.MessageText, []byte(frame)); err != nil {
++					return
++				}
++			}
++		}
++		_, _, _ = conn.Read(r.Context())
++	}))
++	defer upstream.Close()
++	store := &codexAPIAnswerStore{}
++	router, logs := newCodexAPIOpsFixture(t, store, upstream.URL, nil, newCodexAPISlotCache(), 1)
++	server := httptest.NewServer(router)
++	defer server.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	client, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
++	require.NoError(t, err)
++	defer func() { _ = client.CloseNow() }()
++	for range headers {
++		require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-6.2-sol","input":[]}`)))
++		for range 3 {
++			_, _, err := client.Read(ctx)
++			require.NoError(t, err)
++		}
++		<-logs
++	}
++	require.Equal(t, []service.CodexAPISafetyBuffering{
++		{AccountID: 2, Model: "gpt-6.2-sol", Transport: "ws", FasterModel: "gpt-6-luna", Expected: true},
++		{AccountID: 2, Model: "gpt-6.2-sol", Transport: "ws", Expected: true},
++	}, store.recorded())
++}
+diff --git a/backend/internal/handler/codex_api_websocket.go b/backend/internal/handler/codex_api_websocket.go
+index 4fa82e09a0dcab300456d63742d3b4549473ee44..373b516c4bc3ca376f7431c490390c1247b5a64a 100644
+--- a/backend/internal/handler/codex_api_websocket.go
++++ b/backend/internal/handler/codex_api_websocket.go
+@@ -131,2 +131,33 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
+ 	defer func() { _ = transport.Close() }()
++	answers := codexAPIAnswersModel(target)
++	// The turn whose answer has not said yet whether it names a faster model.
++	var turnMu sync.Mutex
++	turnModel := ""
++	startTurn := func(frame []byte) {
++		if !answers || gjson.GetBytes(frame, "type").String() != "response.create" {
++			return
++		}
++		turnMu.Lock()
++		defer turnMu.Unlock()
++		turnModel = gjson.GetBytes(frame, "model").String()
++		// A warm-up generates nothing, so there is no answer to judge.
++		if generate := gjson.GetBytes(frame, "generate"); generate.Exists() && !generate.Bool() {
++			turnModel = ""
++		}
++	}
++	// takeTurn returns the model of the open turn once.
++	takeTurn := func() string {
++		turnMu.Lock()
++		defer turnMu.Unlock()
++		model := turnModel
++		turnModel = ""
++		return model
++	}
++	if bridge, ok := transport.(interface{ OnHTTPAnswer(func(http.Header)) }); ok && answers {
++		bridge.OnHTTPAnswer(func(header http.Header) {
++			if fasterModel, known := service.CodexAPIFasterModel(header); known {
++				h.recordCodexAPISafetyBuffering(recordContext, account.ID, takeTurn(), "ws_http", fasterModel, false)
++			}
++		})
++	}
+ 	refusals, _ := transport.(interface{ HTTPRefusal() (int, []byte) })
+@@ -223,2 +254,3 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
+ 			}
++			startTurn(body)
+ 			return kind, payload, nil
+@@ -233,2 +265,5 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
+ 			recordFailure(payload)
++			if fasterModel, known := codexAPIMetadataFasterModel(payload); known && answers {
++				h.recordCodexAPISafetyBuffering(recordContext, account.ID, takeTurn(), "ws", fasterModel, false)
++			}
+ 			switch gjson.GetBytes(payload, "type").String() {
+diff --git a/backend/internal/repository/codex_api_safety_buffering.go b/backend/internal/repository/codex_api_safety_buffering.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..757017a2f016400e838e0d25186925b0b12f3717
+--- /dev/null
++++ b/backend/internal/repository/codex_api_safety_buffering.go
+@@ -0,0 +1,19 @@
++package repository
++
++import (
++	"context"
++	"fmt"
++
++	"github.com/Wei-Shaw/sub2api/internal/service"
++)
++
++func (r *opsRepository) InsertCodexAPISafetyBuffering(ctx context.Context, entry service.CodexAPISafetyBuffering) error {
++	if r == nil || r.db == nil {
++		return fmt.Errorf("nil ops repository")
++	}
++	_, err := r.db.ExecContext(ctx, `
++INSERT INTO codex_api_safety_buffering (account_id, model, transport, faster_model, expected, dropped, request_id)
++VALUES ($1, $2, $3, $4, $5, $6, $7)`,
++		entry.AccountID, entry.Model, entry.Transport, entry.FasterModel, entry.Expected, entry.Dropped, entry.RequestID)
++	return err
++}
+diff --git a/backend/internal/service/codex_api_safety_buffering.go b/backend/internal/service/codex_api_safety_buffering.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb961b663b7021bcea90b1bffd10cdf135f12047
+--- /dev/null
++++ b/backend/internal/service/codex_api_safety_buffering.go
+@@ -0,0 +1,65 @@
++package service
++
++import (
++	"context"
++	"net/http"
++	"strings"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
++	"go.uber.org/zap"
++)
++
++// CodexAPIFasterModelHeader names the model the upstream offers as the faster
++// one for the model that is answering. A response header over HTTP, an entry of
++// the codex.response.metadata event on a WebSocket.
++const CodexAPIFasterModelHeader = "x-codex-safety-buffering-faster-model"
++
++// CodexAPIFasterModelExpected reports whether an answer of this model normally
++// comes with CodexAPIFasterModelHeader. The luna models are the faster ones, and
++// the automatic review model has none either.
++func CodexAPIFasterModelExpected(model string) bool {
++	model = strings.ToLower(model)
++	return model != "" && model != "codex-auto-review" && !strings.Contains(model, "luna")
++}
++
++// CodexAPIFasterModel reads the header of an HTTP answer. known is false when
++// the answer carries no Codex header at all, which says nothing about the model:
++// some endpoints and older gateways pass none on.
++func CodexAPIFasterModel(header http.Header) (value string, known bool) {
++	for name := range header {
++		if strings.HasPrefix(strings.ToLower(name), "x-codex-") {
++			return header.Get(CodexAPIFasterModelHeader), true
++		}
++	}
++	return "", false
++}
++
++// CodexAPISafetyBuffering is what one upstream answer said.
++type CodexAPISafetyBuffering struct {
++	AccountID   int64
++	Model       string
++	Transport   string // "http", "ws", or "ws_http" for a WebSocket turn sent over HTTP
++	FasterModel string
++	Expected    bool
++	Dropped     bool
++	RequestID   string
++}
++
++type codexAPISafetyBufferingStore interface {
++	InsertCodexAPISafetyBuffering(context.Context, CodexAPISafetyBuffering) error
++}
++
++// RecordCodexAPISafetyBuffering stores one answer for monitoring. It is written
++// whether or not error monitoring is on.
++func (s *OpsService) RecordCodexAPISafetyBuffering(ctx context.Context, entry CodexAPISafetyBuffering) {
++	if s == nil {
++		return
++	}
++	store, ok := s.opsRepo.(codexAPISafetyBufferingStore)
++	if !ok {
++		return
++	}
++	if err := store.InsertCodexAPISafetyBuffering(ctx, entry); err != nil {
++		logger.L().Warn("codex_api.safety_buffering_record_failed", zap.Int64("account_id", entry.AccountID), zap.Error(err))
++	}
++}
+diff --git a/backend/internal/service/codex_api_websocket_bridge.go b/backend/internal/service/codex_api_websocket_bridge.go
+index 5cd16cdbb33b98788c32d4c7a37479ec392a6554..78e58058ae3daa07d317c93c5a4a3e8aeb56140a 100644
+--- a/backend/internal/service/codex_api_websocket_bridge.go
++++ b/backend/internal/service/codex_api_websocket_bridge.go
+@@ -94,2 +94,4 @@ type codexAPIWSHTTPBridge struct {
+ 	replayLimited   bool
++	// Told the headers of every turn the upstream answers over HTTP.
++	onHTTPAnswer func(http.Header)
+ 	// Belong to the frame ReadFrame returned last; only its caller reads them.
+@@ -99,2 +101,7 @@ type codexAPIWSHTTPBridge struct {
+ 
++// OnHTTPAnswer has to be called before the first frame is written.
++func (b *codexAPIWSHTTPBridge) OnHTTPAnswer(observe func(http.Header)) {
++	b.onHTTPAnswer = observe
++}
++
+ // HTTPRefusal returns the upstream response behind the frame just read, if that
+@@ -635,2 +642,5 @@ func (b *codexAPIWSHTTPBridge) streamHTTP(ctx context.Context, turn *codexAPIBri
+ 	defer func() { _ = response.Body.Close() }()
++	if b.onHTTPAnswer != nil {
++		b.onHTTPAnswer(response.Header)
++	}
+ 	stop := context.AfterFunc(ctx, func() { _ = response.Body.Close() })
+diff --git a/backend/migrations/900_codex_api_safety_buffering.sql b/backend/migrations/900_codex_api_safety_buffering.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..b650fc2b97dfd1cf632fd88bc3ec37b8f210c181
+--- /dev/null
++++ b/backend/migrations/900_codex_api_safety_buffering.sql
+@@ -0,0 +1,17 @@
++-- One row for every Codex API answer that came back with a success status:
++-- whether the upstream named a faster model for it in
++-- x-codex-safety-buffering-faster-model. It names one for the larger models, so
++-- an answer without it may have come from the faster model itself.
++CREATE TABLE IF NOT EXISTS codex_api_safety_buffering (
++    id           BIGSERIAL PRIMARY KEY,
++    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
++    account_id   BIGINT      NOT NULL,
++    model        TEXT        NOT NULL,
++    transport    TEXT        NOT NULL,
++    faster_model TEXT        NOT NULL DEFAULT '',
++    expected     BOOLEAN     NOT NULL,
++    dropped      BOOLEAN     NOT NULL DEFAULT FALSE,
++    request_id   TEXT        NOT NULL DEFAULT ''
++);
++CREATE INDEX IF NOT EXISTS idx_codex_api_safety_buffering_created_at
++    ON codex_api_safety_buffering (created_at);
