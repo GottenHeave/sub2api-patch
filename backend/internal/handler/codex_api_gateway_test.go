@@ -467,6 +467,8 @@ func TestCodexAPIWebSocketUsageRecordsPerTurnTiming(t *testing.T) {
 			}
 			require.Equal(t, 12, log.InputTokens)
 			require.Equal(t, 3, log.OutputTokens)
+			// Billing is deduplicated by this id, so every turn needs its own.
+			require.Equal(t, fmt.Sprintf("resp_%d", turn), log.RequestID)
 		case <-ctx.Done():
 			t.Fatal("WebSocket usage was not recorded")
 		}
