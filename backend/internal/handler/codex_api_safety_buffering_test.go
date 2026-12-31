@@ -225,6 +225,8 @@ func TestCodexAPIDropsAnswersWithoutFasterModel(t *testing.T) {
 			answer: "2", sent: []string{"send 1", "send 1", "send 2"}, dropped: []bool{true, false}},
 		{name: "faster model itself", body: `{"model":"gpt-6-luna","stream":true}`, replies: map[int64]codexAPIReply{1: codexAPIUnnamedReply("1")},
 			answer: "1", sent: []string{"send 1"}, dropped: []bool{false}},
+		{name: "luna under another name", body: `{"model":"gpt-reserve","stream":true}`, replies: map[int64]codexAPIReply{1: codexAPIUnnamedReply("1")},
+			answer: "1", sent: []string{"send 1"}, dropped: []bool{false}},
 		{name: "bound to its account", body: `{"model":"gpt-6.3-astra","stream":true,"previous_response_id":"resp_0"}`, replies: map[int64]codexAPIReply{1: codexAPIUnnamedReply("1")},
 			setup:  func(f *codexAPIFailoverFixture) { f.resources = codexAPIBoundResourceCache{accountID: 1} },
 			answer: "1", sent: []string{"send 1"}, dropped: []bool{false}},

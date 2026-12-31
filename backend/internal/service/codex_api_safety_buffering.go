@@ -15,11 +15,12 @@ import (
 const CodexAPIFasterModelHeader = "x-codex-safety-buffering-faster-model"
 
 // CodexAPIFasterModelExpected reports whether an answer of this model normally
-// comes with CodexAPIFasterModelHeader. The luna models are the faster ones, and
-// the automatic review model has none either.
+// comes with CodexAPIFasterModelHeader. The luna models are the faster ones,
+// gpt-reserve is one of them ("Luna Reserve" in Codex), and the automatic review
+// model has none either.
 func CodexAPIFasterModelExpected(model string) bool {
 	model = strings.ToLower(model)
-	return model != "" && model != "codex-auto-review" && !strings.Contains(model, "luna")
+	return model != "" && model != "codex-auto-review" && model != "gpt-reserve" && !strings.Contains(model, "luna")
 }
 
 // CodexAPIFasterModel reads the header of an HTTP answer. known is false when
