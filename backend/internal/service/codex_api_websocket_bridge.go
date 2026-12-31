@@ -92,9 +92,16 @@ type codexAPIWSHTTPBridge struct {
 	switched        time.Time
 	nativeAmbiguous bool
 	replayLimited   bool
+	// Told the headers of every turn the upstream answers over HTTP.
+	onHTTPAnswer func(http.Header)
 	// Belong to the frame ReadFrame returned last; only its caller reads them.
 	refusedStatus int
 	refusedBody   []byte
+}
+
+// OnHTTPAnswer has to be called before the first frame is written.
+func (b *codexAPIWSHTTPBridge) OnHTTPAnswer(observe func(http.Header)) {
+	b.onHTTPAnswer = observe
 }
 
 // HTTPRefusal returns the upstream response behind the frame just read, if that
@@ -633,6 +640,9 @@ func (b *codexAPIWSHTTPBridge) streamHTTP(ctx context.Context, turn *codexAPIBri
 		}
 	}
 	defer func() { _ = response.Body.Close() }()
+	if b.onHTTPAnswer != nil {
+		b.onHTTPAnswer(response.Header)
+	}
 	stop := context.AfterFunc(ctx, func() { _ = response.Body.Close() })
 	defer stop()
 	scanner := bufio.NewScanner(io.LimitReader(response.Body, CodexAPIResponsesBodyLimit))
