@@ -768,6 +768,21 @@ func TestCodexAPIAllowanceErrorFailsOverToNextUsableAccount(t *testing.T) {
 	}
 }
 
+func TestCodexAPIIneligibleAccountFailsOverToNextAccount(t *testing.T) {
+	f := newCodexAPIFailoverFixture(1, 2)
+	f.replies[1] = codexAPIReply{status: http.StatusForbidden, body: `{"error":{"code":"subscription_sharing_user_not_eligible","message":"The ChatGPT user is not eligible for subscription sharing.","type":"invalid_request_error"}}`}
+	f.replies[2] = codexAPIQueueReply()
+
+	writer, rows := f.serve(t, newCodexAPIResponsesRequest(codexAPIQueueStream))
+
+	require.Equal(t, http.StatusOK, writer.Code)
+	require.Equal(t, codexAPIQueueCompleted, writer.Body.String())
+	require.Equal(t, []string{"acquire 1", "send 1", "close 1", "release 1", "acquire 2", "send 2", "close 2", "release 2"}, f.events)
+	require.Len(t, rows, 1)
+	require.EqualValues(t, 1, *rows[0].AccountID)
+	require.Equal(t, http.StatusForbidden, *rows[0].UpstreamStatusCode)
+}
+
 func TestCodexAPIAllowanceErrorWithoutServingAccount(t *testing.T) {
 	first := codexAPIReply{status: http.StatusTooManyRequests, header: http.Header{"Content-Type": {"application/json"}, "X-Codex-Primary-Used-Percent": {"100"}}, body: codexAPIUsageLimitBody}
 	second := codexAPIReply{status: http.StatusTooManyRequests, header: http.Header{"X-Second": {"1"}}, body: `{"error":{"type":"usage_not_included"}}`}
@@ -827,6 +842,7 @@ func TestCodexAPIOtherOutcomesStayOnFirstAccount(t *testing.T) {
 		{name: "ordinary rate limit", reply: codexAPIReply{status: http.StatusTooManyRequests, body: `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"not usage_limit_reached"}}`}},
 		{name: "429 too long to classify", reply: codexAPIReply{status: http.StatusTooManyRequests, body: long}},
 		{name: "payment required for another reason", reply: codexAPIReply{status: http.StatusPaymentRequired, body: `{"detail":{"code":"other"}}`}},
+		{name: "forbidden for another reason", reply: codexAPIReply{status: http.StatusForbidden, body: `{"error":{"type":"invalid_request_error","code":"other","message":"Forbidden"}}`}},
 		{name: "server error", reply: codexAPIReply{status: http.StatusServiceUnavailable, body: codexAPIUsageLimitBody}},
 		{name: "transport error", reply: codexAPIReply{err: errors.New("connection reset")}},
 		{name: "allowance error inside a stream", reply: codexAPIReply{status: http.StatusOK, header: http.Header{"Content-Type": {"text/event-stream"}}, body: "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"usage_limit_reached\"}}}\n\n"}},
