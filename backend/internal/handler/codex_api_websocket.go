@@ -129,6 +129,37 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
 	var completedTurn openaiwsv2.RelayTurnResult
 	transport := h.gatewayService.CodexAPIWebSocketTransport(ctx, codexAPIWSFrameConn{upstream}, account, c.Request, target)
 	defer func() { _ = transport.Close() }()
+	answers := codexAPIAnswersModel(target)
+	// The turn whose answer has not said yet whether it names a faster model.
+	var turnMu sync.Mutex
+	turnModel := ""
+	startTurn := func(frame []byte) {
+		if !answers || gjson.GetBytes(frame, "type").String() != "response.create" {
+			return
+		}
+		turnMu.Lock()
+		defer turnMu.Unlock()
+		turnModel = gjson.GetBytes(frame, "model").String()
+		// A warm-up generates nothing, so there is no answer to judge.
+		if generate := gjson.GetBytes(frame, "generate"); generate.Exists() && !generate.Bool() {
+			turnModel = ""
+		}
+	}
+	// takeTurn returns the model of the open turn once.
+	takeTurn := func() string {
+		turnMu.Lock()
+		defer turnMu.Unlock()
+		model := turnModel
+		turnModel = ""
+		return model
+	}
+	if bridge, ok := transport.(interface{ OnHTTPAnswer(func(http.Header)) }); ok && answers {
+		bridge.OnHTTPAnswer(func(header http.Header) {
+			if fasterModel, known := service.CodexAPIFasterModel(header); known {
+				h.recordCodexAPISafetyBuffering(recordContext, account.ID, takeTurn(), "ws_http", fasterModel, false)
+			}
+		})
+	}
 	refusals, _ := transport.(interface{ HTTPRefusal() (int, []byte) })
 	// A bare error is often repeated by the response.failed of the same turn.
 	bareError := ""
@@ -221,6 +252,7 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
 					imageRelease = release
 				}
 			}
+			startTurn(body)
 			return kind, payload, nil
 		},
 		OnTurnComplete: func(turn openaiwsv2.RelayTurnResult) {
@@ -231,6 +263,9 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
 				turnSlots.observe(payload)
 			}
 			recordFailure(payload)
+			if fasterModel, known := codexAPIMetadataFasterModel(payload); known && answers {
+				h.recordCodexAPISafetyBuffering(recordContext, account.ID, takeTurn(), "ws", fasterModel, false)
+			}
 			switch gjson.GetBytes(payload, "type").String() {
 			case "response.completed", "response.done", "response.incomplete":
 			default:

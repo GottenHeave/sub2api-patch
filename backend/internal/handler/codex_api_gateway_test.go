@@ -223,6 +223,11 @@ func newCodexAPITimingFixture(t *testing.T, baseURL string, upstream service.HTT
 // The account always has a concurrency limit of 1.
 func newCodexAPISlotFixture(t *testing.T, baseURL string, upstream service.HTTPUpstream, slots service.ConcurrencyCache, userLimit int, configure ...func(*config.Config)) (*gin.Engine, <-chan *service.UsageLog) {
 	t.Helper()
+	return newCodexAPIOpsFixture(t, nil, baseURL, upstream, slots, userLimit, configure...)
+}
+
+func newCodexAPIOpsFixture(t *testing.T, opsRepo service.OpsRepository, baseURL string, upstream service.HTTPUpstream, slots service.ConcurrencyCache, userLimit int, configure ...func(*config.Config)) (*gin.Engine, <-chan *service.UsageLog) {
+	t.Helper()
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Default.RateMultiplier = 1
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
@@ -236,7 +241,7 @@ func newCodexAPISlotFixture(t *testing.T, baseURL string, upstream service.HTTPU
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
 	gateway := service.NewOpenAIGatewayService(repo, usage, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
-	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	ops := service.NewOpsService(opsRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	h := &OpenAIGatewayHandler{cfg: cfg, gatewayService: gateway, billingCacheService: billing, opsService: ops, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(slots), SSEPingFormatComment, 0)}
 	router := gin.New()
 	router.Use(OpsErrorLoggerMiddleware(ops))
@@ -526,6 +531,7 @@ type codexAPIFailoverFixture struct {
 	accounts  []service.Account
 	usage     chan *service.UsageLog
 	resources service.GatewayCache
+	answers   *codexAPIAnswerStore
 	// backup holds the bodies that reached ordinary routing.
 	backup   [][]byte
 	onBackup func(*gin.Context)
@@ -539,6 +545,7 @@ func newCodexAPIFailoverFixture(accountIDs ...int64) *codexAPIFailoverFixture {
 		broken:                     map[int64]bool{},
 		replies:                    map[int64]codexAPIReply{},
 		usage:                      make(chan *service.UsageLog, 4),
+		answers:                    &codexAPIAnswerStore{},
 	}
 	for _, id := range accountIDs {
 		f.accounts = append(f.accounts, service.Account{ID: id, Platform: service.PlatformOpenAI, Type: service.AccountTypeCodexAPI, Status: service.StatusActive, Schedulable: true, Concurrency: 1, Priority: int(id), Credentials: map[string]any{"base_url": "https://codex.example", "api_key": "test-key"}})
@@ -646,7 +653,7 @@ func (f *codexAPIFailoverFixture) router(t *testing.T) *gin.Engine {
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
 	gateway := service.NewOpenAIGatewayService(repo, &openAIWSUsageHandlerUsageLogRepoStub{created: f.usage}, nil, nil, nil, nil, f.resources, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, codexAPIFailoverUpstream{f: f}, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
-	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	ops := service.NewOpsService(f.answers, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	h := &OpenAIGatewayHandler{cfg: cfg, gatewayService: gateway, billingCacheService: billing, opsService: ops, concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(f), SSEPingFormatComment, 0)}
 	router := gin.New()
 	router.Use(OpsErrorLoggerMiddleware(ops))
