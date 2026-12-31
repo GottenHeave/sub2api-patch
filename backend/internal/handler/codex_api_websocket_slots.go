@@ -113,6 +113,13 @@ func (s *codexAPITurnSlots) observe(payload []byte) {
 	s.unlockAndReleaseIdle()
 }
 
+// alone reports whether the turn being started is the only one on the socket.
+func (s *codexAPITurnSlots) alone() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.starting == 1 && len(s.running) == 0
+}
+
 func (s *codexAPITurnSlots) close() {
 	s.mu.Lock()
 	s.closed = true
