@@ -586,6 +586,9 @@ func codexAPIRefused(status int, body []byte) bool {
 		return true
 	case http.StatusPaymentRequired:
 		fields, codes = []string{"detail.code", "error.code"}, []string{"deactivated_workspace"}
+	case http.StatusForbidden:
+		// Sign in with ChatGPT, when the account may not be used this way.
+		fields, codes = []string{"error.code"}, []string{"subscription_sharing_user_not_eligible"}
 	case http.StatusTooManyRequests:
 		fields, codes = []string{"error.type", "error.code"}, []string{"usage_limit_reached", "usage_not_included", "insufficient_quota", "credit_balance_exhausted", "subscription_sharing_usage_limit_exceeded"}
 	}
