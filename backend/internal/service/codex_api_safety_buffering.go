@@ -45,6 +45,21 @@ type CodexAPISafetyBuffering struct {
 	RequestID   string
 }
 
+// SettingKeyCodexAPIDropWithoutFasterModel set to "true" makes an answer that
+// should name a faster model and does not go to another account instead of the
+// client. It is read for each such answer, so it takes effect at once.
+const SettingKeyCodexAPIDropWithoutFasterModel = "codex_api_drop_without_faster_model"
+
+// DropCodexAPIAnswerWithoutFasterModel reports whether an answer of this model
+// that names no faster model is to be dropped.
+func (s *OpsService) DropCodexAPIAnswerWithoutFasterModel(ctx context.Context, model string) bool {
+	if s == nil || s.settingRepo == nil || !CodexAPIFasterModelExpected(model) {
+		return false
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyCodexAPIDropWithoutFasterModel)
+	return err == nil && value == "true"
+}
+
 type codexAPISafetyBufferingStore interface {
 	InsertCodexAPISafetyBuffering(context.Context, CodexAPISafetyBuffering) error
 }
