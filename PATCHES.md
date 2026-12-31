@@ -71,6 +71,7 @@ Rows 30 to 35 were added on 2026-12-30.
 | 34: Codex API backup accounts | Let OpenAI API key accounts join a Codex API group and serve through ordinary routing only when no Codex API account can: none usable, all refused (no allowance, login rejected), unreachable, or the request queue gave up | Group membership rule and ordering, dedicated handlers and tests | 10 | +373 / -50 |
 | 35: Codex API quota estimate | When a gateway cannot read `wham/usage` (no Codex login), show the estimate an outside job stored in the account's `extra.codex_api_quota_estimate` | Account usage service and test | 2 | +42 / -1 |
 | 36: Codex API refusal with a reset time | When every account refuses, relay the refusal that says when its allowance comes back, the earliest first, instead of the first one | Dedicated handler and test | 2 | +38 / -13 |
+| 37: Codex API WebSocket turn billing | Bill every turn on a WebSocket under its own response id; under the connection's request id only the first turn was recorded | WebSocket handler and existing timing test | 2 | +5 / -0 |
 
 ## Behavior boundaries
 

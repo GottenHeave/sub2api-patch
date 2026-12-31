@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ovler <44089074+Ovler-Young@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 04:46:13 +0000
+Subject: [PATCH 37/37] fix: bill every Codex API WebSocket turn
+
+Billing is deduplicated by request id. A turn without one of its own took the connection's, so every turn after the first on a socket was refused as a conflicting replay and left no usage record.
+---
+ backend/internal/handler/codex_api_gateway_test.go | 2 ++
+ backend/internal/handler/codex_api_websocket.go    | 3 +++
+ 2 files changed, 5 insertions(+)
+
+diff --git a/backend/internal/handler/codex_api_gateway_test.go b/backend/internal/handler/codex_api_gateway_test.go
+index 9469d587e04b8567fbe715c5b6ed9dc2251d5f32..37f41e2d8e8c5e50441a93a41e676478e01cbe19 100644
+--- a/backend/internal/handler/codex_api_gateway_test.go
++++ b/backend/internal/handler/codex_api_gateway_test.go
+@@ -469,2 +469,4 @@ func TestCodexAPIWebSocketUsageRecordsPerTurnTiming(t *testing.T) {
+ 			require.Equal(t, 3, log.OutputTokens)
++			// Billing is deduplicated by this id, so every turn needs its own.
++			require.Equal(t, fmt.Sprintf("resp_%d", turn), log.RequestID)
+ 		case <-ctx.Done():
+diff --git a/backend/internal/handler/codex_api_websocket.go b/backend/internal/handler/codex_api_websocket.go
+index 6b2bf74637a3c3aee57e77949d7c81e47c8c4327..4fa82e09a0dcab300456d63742d3b4549473ee44 100644
+--- a/backend/internal/handler/codex_api_websocket.go
++++ b/backend/internal/handler/codex_api_websocket.go
+@@ -250,2 +250,5 @@ func (h *OpenAIGatewayHandler) forwardCodexAPIWebSocket(c *gin.Context, key *ser
+ 			lastBilledID = result.ResponseID
++			// Without its own id a turn is billed under the connection's request
++			// id, which every turn on the socket shares.
++			result.RequestID = result.ResponseID
+ 			result.UpstreamTerminalEvent = gjson.GetBytes(payload, "type").String()
