@@ -42,10 +42,10 @@ index b45b101d890eb59fbeeee0814c4fcb646e8afc2c..8ee8928b2540bdb8d3712a4318f64d77
 +		}
  		// OpenAI forwards everything to the Responses API.
 diff --git a/backend/internal/handler/openai_gateway_handler.go b/backend/internal/handler/openai_gateway_handler.go
-index 741379e63169a262aef4c3b82965fc8f772f2178..3523971a70446e845c9aac57b3aa28fa43724724 100644
+index fd92bd2bf20bda3398de0aabe05d256123ecefbf..4fe31799bbcfea2e906699fa9c89a93ff001285d 100644
 --- a/backend/internal/handler/openai_gateway_handler.go
 +++ b/backend/internal/handler/openai_gateway_handler.go
-@@ -2234,2 +2234,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
+@@ -3182,2 +3182,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
  
 +type openAIWebSocketEndpointOptions struct {
 +	Realtime    bool
@@ -53,7 +53,7 @@ index 741379e63169a262aef4c3b82965fc8f772f2178..3523971a70446e845c9aac57b3aa28fa
 +}
 +
  // ResponsesWebSocket handles OpenAI Responses API WebSocket ingress endpoint
-@@ -2237,2 +2242,18 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
+@@ -3185,2 +3190,18 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
  func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 +	h.openAIWebSocket(c, openAIWebSocketEndpointOptions{})
 +}
@@ -72,16 +72,16 @@ index 741379e63169a262aef4c3b82965fc8f772f2178..3523971a70446e845c9aac57b3aa28fa
 +
 +func (h *OpenAIGatewayHandler) openAIWebSocket(c *gin.Context, opts openAIWebSocketEndpointOptions) {
  	if !isOpenAIWSUpgradeRequest(c.Request) {
-@@ -2256,3 +2277,3 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -3204,3 +3225,3 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  		c,
 -		"handler.openai_gateway.responses_ws",
 +		openAIWebSocketLoggerName(opts),
  		zap.Int64("user_id", subject.UserID),
-@@ -2261,2 +2282,3 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -3209,2 +3230,3 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  		zap.Bool("openai_ws_mode", true),
 +		zap.Bool("realtime", opts.Realtime),
  	)
-@@ -2312,39 +2334,53 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -3262,51 +3284,65 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  
 -	firstMessageTimeout := service.ResolveOpenAIWSClientFirstMessageTimeout(h.cfg)
 -	msgType, firstMessage, err := service.ReadOpenAIWSClientMessage(
@@ -120,6 +120,18 @@ index 741379e63169a262aef4c3b82965fc8f772f2178..3523971a70446e845c9aac57b3aa28fa
 +				return
 +			}
 +			closeStatus, closeReason := summarizeWSCloseErrorForLog(readErr)
++			if isOpenAIWSClientEarlyDisconnect(readErr) {
++				reqLog.Debug("openai.websocket_client_closed_before_first_message",
++					zap.Error(readErr),
++					zap.String("client_ip", clientIP),
++					zap.String("close_status", closeStatus),
++					zap.String("close_reason", closeReason),
++				)
++				if coderws.CloseStatus(readErr) == coderws.StatusNormalClosure {
++					closeOpenAIClientWS(wsConn, coderws.StatusNormalClosure, "")
++				}
++				return
++			}
 +			reqLog.Warn("openai.websocket_read_first_message_failed",
 +				zap.Error(readErr),
 +				zap.String("client_ip", clientIP),
@@ -131,6 +143,18 @@ index 741379e63169a262aef4c3b82965fc8f772f2178..3523971a70446e845c9aac57b3aa28fa
  			return
  		}
 -		closeStatus, closeReason := summarizeWSCloseErrorForLog(err)
+-		if isOpenAIWSClientEarlyDisconnect(err) {
+-			reqLog.Debug("openai.websocket_client_closed_before_first_message",
+-				zap.Error(err),
+-				zap.String("client_ip", clientIP),
+-				zap.String("close_status", closeStatus),
+-				zap.String("close_reason", closeReason),
+-			)
+-			if coderws.CloseStatus(err) == coderws.StatusNormalClosure {
+-				closeOpenAIClientWS(wsConn, coderws.StatusNormalClosure, "")
+-			}
+-			return
+-		}
 -		reqLog.Warn("openai.websocket_read_first_message_failed",
 -			zap.Error(err),
 -			zap.String("client_ip", clientIP),
@@ -166,12 +190,12 @@ index 741379e63169a262aef4c3b82965fc8f772f2178..3523971a70446e845c9aac57b3aa28fa
 +	if reqModel == "" && realtimeCallID == "" {
 +		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, openAIWebSocketMissingModelReason(opts))
  		return
-@@ -2394,3 +2430,3 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -3411,3 +3447,3 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  	imageIntent := service.IsExplicitImageGenerationIntent("/v1/responses", reqModel, firstMessage)
 -	if imageIntent && !service.GroupAllowsImageGeneration(apiKey.Group) {
 +	if !opts.Realtime && imageIntent && !service.GroupAllowsImageGeneration(apiKey.Group) {
  		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, service.ImageGenerationPermissionMessage())
-@@ -2478,2 +2514,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -3504,2 +3540,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  	requiredTransport := service.OpenAIUpstreamTransportResponsesWebsocketV2Ingress
 +	if opts.Realtime {
 +		requiredTransport = service.OpenAIUpstreamTransportRealtimeWebsocket
@@ -180,47 +204,47 @@ index 741379e63169a262aef4c3b82965fc8f772f2178..3523971a70446e845c9aac57b3aa28fa
 +		}
 +	}
  	if requestPlatform == service.PlatformGrok {
-@@ -2492,2 +2534,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -3543,2 +3585,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  	)
 +	if realtimeCallID != "" {
 +		sessionHash = service.OpenAIRealtimeCallSessionHash(realtimeCallID)
 +		ctx = h.gatewayService.WithOpenAIRealtimeCallAccount(ctx, apiKey.GroupID, realtimeCallID)
 +	}
  	ctx = service.WithOpenAIGuardianParentAffinity(ctx, c, firstMessage, reqModel)
-@@ -2567,2 +2613,5 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -3623,2 +3669,5 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  	requiredCapability := service.OpenAIEndpointCapabilityChatCompletions
 +	if opts.Realtime {
 +		requiredCapability = ""
 +	}
  	if service.IsExplicitImageGenerationIntent("/v1/responses", reqModel, firstMessage) && requestPlatform == service.PlatformOpenAI {
-@@ -2587,3 +2636,3 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -3651,3 +3700,3 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  			apiKey.GroupID,
 -			previousResponseID,
 +			openAIWebSocketPreviousResponseID(previousResponseID, opts),
  			sessionHash,
-@@ -2605,2 +2654,4 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -3682,2 +3731,4 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  				closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
 +			} else if opts.Realtime {
 +				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account supports this realtime request")
  			} else {
-@@ -2762,3 +2813,3 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -3896,3 +3947,3 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  				}
 -				if turn == 1 {
 +				if turn == 1 && !opts.Realtime {
  					return nil
-@@ -2826,3 +2877,3 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -3977,3 +4028,3 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  				turnPricing.freeze(turnAt)
 -				if turn == 1 {
 +				if turn == 1 || opts.Realtime {
  					return nil
-@@ -2865,3 +2916,5 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -4016,3 +4067,5 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  				}()
 -				releaseTurnSlots()
 +				if !opts.Realtime {
 +					releaseTurnSlots()
 +				}
  				turnRequestedModel := reqModel
-@@ -2984,3 +3037,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -4137,3 +4190,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  			resetCyberTurnBodies(wsFirstMessage)
 -			err := h.gatewayService.ProxyResponsesWebSocketFromClient(wsAttemptCtx, c, wsConn, account, token, wsFirstMessage, hooks)
 +			var err error
@@ -234,7 +258,7 @@ index 741379e63169a262aef4c3b82965fc8f772f2178..3523971a70446e845c9aac57b3aa28fa
 +				err = h.gatewayService.ProxyResponsesWebSocketFromClient(wsAttemptCtx, c, wsConn, account, token, wsFirstMessage, hooks)
 +			}
  			if err == nil {
-@@ -3099,2 +3161,54 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+@@ -4282,2 +4344,54 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
  
 +func openAIWebSocketLoggerName(opts openAIWebSocketEndpointOptions) string {
 +	if opts.Realtime {

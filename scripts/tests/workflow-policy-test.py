@@ -17,6 +17,27 @@ RELEASE = (ROOT / ".github/workflows/auto-release.yml").read_text()
 
 
 class WorkflowPolicyTest(unittest.TestCase):
+    def test_realtime_handshake_preserves_client_early_disconnect(self) -> None:
+        relative = 'backend/internal/handler/openai_gateway_handler.go'
+        patch = next((ROOT / 'patches/cur').glob('0007-*.patch')).read_text()
+        hunk = next(h for h in re.findall(r'(?ms)^@@ .*?(?=^@@ |^diff --git |\Z)', patch)
+                    if 'var readErr error' in h)
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / relative
+            target.parent.mkdir(parents=True)
+            target.write_bytes((ROOT / 'scripts/tests/fixtures/upstream-ws-first-message.go').read_bytes())
+            result = subprocess.run(['git', 'apply', '-'], input=f'--- a/{relative}\n+++ b/{relative}\n{hunk}',
+                                    cwd=directory, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            source = target.read_text()
+            self.assertIn('!opts.Realtime || (queryModel == "" && realtimeCallID == "")', source)
+            early_close = source.split('if isOpenAIWSClientEarlyDisconnect(readErr) {', 1)[1]
+            before_warn, _ = early_close.split('reqLog.Warn("openai.websocket_read_first_message_failed"', 1)
+            self.assertIn('reqLog.Debug("openai.websocket_client_closed_before_first_message"', before_warn)
+            self.assertIn('if coderws.CloseStatus(readErr) == coderws.StatusNormalClosure {', before_warn)
+            self.assertIn('closeOpenAIClientWS(wsConn, coderws.StatusNormalClosure, "")', before_warn)
+            self.assertRegex(before_warn, r'}\s+return\s+}\s*$')
+
     def test_realtime_usage_preserves_requested_reasoning_model_fallback(self) -> None:
         relative = 'backend/internal/service/openai_ws_v2_passthrough_adapter.go'
         patch = next((ROOT / 'patches/cur').glob('0007-*.patch')).read_text()
