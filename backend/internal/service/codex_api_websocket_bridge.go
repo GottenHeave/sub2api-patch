@@ -92,15 +92,16 @@ type codexAPIWSHTTPBridge struct {
 	switched        time.Time
 	nativeAmbiguous bool
 	replayLimited   bool
-	// Told the headers of every turn the upstream answers over HTTP.
-	onHTTPAnswer func(http.Header)
+	// Told the headers of every turn the upstream answers over HTTP. An error
+	// ends the connection with it instead of relaying the answer.
+	onHTTPAnswer func(http.Header) error
 	// Belong to the frame ReadFrame returned last; only its caller reads them.
 	refusedStatus int
 	refusedBody   []byte
 }
 
 // OnHTTPAnswer has to be called before the first frame is written.
-func (b *codexAPIWSHTTPBridge) OnHTTPAnswer(observe func(http.Header)) {
+func (b *codexAPIWSHTTPBridge) OnHTTPAnswer(observe func(http.Header) error) {
 	b.onHTTPAnswer = observe
 }
 
@@ -168,7 +169,8 @@ func (b *codexAPIWSHTTPBridge) ReadFrame(ctx context.Context) (coderws.MessageTy
 				b.mu.Lock()
 				switched := b.httpMode
 				b.mu.Unlock()
-				if switched {
+				// The native socket was closed on purpose after the switch.
+				if switched && frame.turn == nil {
 					continue
 				}
 			}
@@ -641,7 +643,10 @@ func (b *codexAPIWSHTTPBridge) streamHTTP(ctx context.Context, turn *codexAPIBri
 	}
 	defer func() { _ = response.Body.Close() }()
 	if b.onHTTPAnswer != nil {
-		b.onHTTPAnswer(response.Header)
+		if err := b.onHTTPAnswer(response.Header); err != nil {
+			b.emit(codexAPIBridgeFrame{kind: coderws.MessageText, err: err, turn: turn})
+			return nil
+		}
 	}
 	stop := context.AfterFunc(ctx, func() { _ = response.Body.Close() })
 	defer stop()
