@@ -373,6 +373,11 @@ func (h *OpenAIGatewayHandler) forwardCodexAPI(c *gin.Context, key *service.APIK
 			continue
 		}
 		account = candidate
+		if !webSocket && response.StatusCode >= 200 && response.StatusCode < 300 && codexAPIAnswersModel(target) {
+			if fasterModel, known := service.CodexAPIFasterModel(response.Header); known {
+				h.recordCodexAPISafetyBuffering(c, candidate.ID, requestModel, "http", fasterModel, false)
+			}
+		}
 		if response.StatusCode >= http.StatusBadRequest {
 			service.AppendCodexAPIUpstreamError(c, account, response.StatusCode, errorBody, "")
 		}
