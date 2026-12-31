@@ -174,9 +174,11 @@ func TestCodexAPIDropsAnswersWithoutFasterModel(t *testing.T) {
 		body    string
 		replies map[int64]codexAPIReply
 		setup   func(*codexAPIFailoverFixture)
-		answer  string
-		sent    []string
-		dropped []bool
+		// accounts is 1 and 2 unless a case needs others.
+		accounts []int64
+		answer   string
+		sent     []string
+		dropped  []bool
 	}{
 		{name: "next account names one", replies: map[int64]codexAPIReply{1: codexAPIUnnamedReply("1"), 2: codexAPINamedReply("2")},
 			answer: "2", sent: []string{"send 1", "send 2"}, dropped: []bool{true, false}},
@@ -191,6 +193,36 @@ func TestCodexAPIDropsAnswersWithoutFasterModel(t *testing.T) {
 		{name: "the rest is busy", replies: map[int64]codexAPIReply{1: codexAPIUnnamedReply("1")},
 			setup:  func(f *codexAPIFailoverFixture) { f.full[2] = true },
 			answer: "1", sent: []string{"send 1", "send 1"}, dropped: []bool{true, false}},
+		{name: "asked again, one fails", replies: map[int64]codexAPIReply{1: codexAPIUnnamedReply("1"), 2: codexAPIUnnamedReply("2"), 3: refused},
+			setup: func(f *codexAPIFailoverFixture) {
+				f.onSend = func(id int64) {
+					if id == 3 {
+						f.replies[1] = failed
+					}
+				}
+			},
+			accounts: []int64{1, 2, 3}, answer: "2", sent: []string{"send 1", "send 2", "send 3", "send 1", "send 2"}, dropped: []bool{true, true, false}},
+		{name: "asked again, one breaks off", replies: map[int64]codexAPIReply{1: codexAPIUnnamedReply("1"), 2: codexAPIUnnamedReply("2"), 3: refused},
+			setup: func(f *codexAPIFailoverFixture) {
+				f.onSend = func(id int64) {
+					if id == 3 {
+						f.replies[1] = codexAPIReply{err: errors.New("reset")}
+					}
+				}
+			},
+			accounts: []int64{1, 2, 3}, answer: "2", sent: []string{"send 1", "send 2", "send 3", "send 1", "send 2"}, dropped: []bool{true, true, false}},
+		{name: "asked again refuses, the busy one is still asked", replies: map[int64]codexAPIReply{1: codexAPIUnnamedReply("1"), 2: codexAPINamedReply("2")},
+			setup: func(f *codexAPIFailoverFixture) {
+				f.full[2] = true
+				sends := 0
+				f.onSend = func(id int64) {
+					if sends++; sends == 2 {
+						f.replies[1] = refused
+						delete(f.full, 2)
+					}
+				}
+			},
+			answer: "2", sent: []string{"send 1", "send 1", "send 2"}, dropped: []bool{true, false}},
 		{name: "faster model itself", body: `{"model":"gpt-6-luna","stream":true}`, replies: map[int64]codexAPIReply{1: codexAPIUnnamedReply("1")},
 			answer: "1", sent: []string{"send 1"}, dropped: []bool{false}},
 		{name: "bound to its account", body: `{"model":"gpt-6.3-astra","stream":true,"previous_response_id":"resp_0"}`, replies: map[int64]codexAPIReply{1: codexAPIUnnamedReply("1")},
@@ -204,7 +236,11 @@ func TestCodexAPIDropsAnswersWithoutFasterModel(t *testing.T) {
 			answer: "1", sent: []string{"send 1"}, dropped: []bool{false}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f := newCodexAPIFailoverFixture(1, 2)
+			accounts := test.accounts
+			if accounts == nil {
+				accounts = []int64{1, 2}
+			}
+			f := newCodexAPIFailoverFixture(accounts...)
 			f.settings = codexAPIDropSettings{}
 			f.replies = test.replies
 			if test.setup != nil {
