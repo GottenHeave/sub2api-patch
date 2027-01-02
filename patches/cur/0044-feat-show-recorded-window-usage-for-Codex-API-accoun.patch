@@ -1,0 +1,360 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sub2api-patch automation <actions@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 08:22:53 +0000
+Subject: [PATCH 44/44] feat: show recorded window usage for Codex API accounts
+
+The 5h and 7d bars of a Codex API account carry the requests, tokens and
+cost that usage_logs recorded for it, as native OpenAI accounts show them.
+A window starts at the quota's reset time minus its length, or that long
+ago if the reset time is unknown. A 5h or 7d window the account's limit
+lacks is shown as the last 5h or 7d without a percentage. An unreadable
+quota keeps its error next to the recorded usage.
+---
+ .../service/account_usage_codex_api.go        | 81 +++++++++++++++++--
+ .../service/account_usage_codex_api_test.go   | 73 +++++++++++++++++
+ .../components/account/AccountUsageCell.vue   | 65 ++++++++++++---
+ .../__tests__/AccountUsageCell.spec.ts        | 47 +++++++++++
+ .../src/i18n/locales/en/admin/accounts.ts     |  2 +
+ .../src/i18n/locales/zh/admin/accounts.ts     |  2 +
+ 6 files changed, 253 insertions(+), 17 deletions(-)
+
+diff --git a/backend/internal/service/account_usage_codex_api.go b/backend/internal/service/account_usage_codex_api.go
+index f638ca805d17090d30fad58b4ee09d1c7031b472..39de2600f45eb407c43c04fc4f309f163842763f 100644
+--- a/backend/internal/service/account_usage_codex_api.go
++++ b/backend/internal/service/account_usage_codex_api.go
+@@ -8,2 +8,3 @@ import (
+ 	"io"
++	"log"
+ 	"net/http"
+@@ -17,12 +18,76 @@ func (s *AccountUsageService) getCodexAPIUsage(ctx context.Context, account *Acc
+ 	if err != nil {
+-		if payload = codexAPIQuotaEstimate(account); payload == nil {
+-			return nil, err
++		payload = codexAPIQuotaEstimate(account)
++	}
++	usage := &UsageInfo{}
++	if payload != nil {
++		fetchedAt := time.Unix(payload.FetchedAt, 0)
++		payload.Credits = nil
++		usage.UpdatedAt = &fetchedAt
++		usage.CodexAPIQuota = payload
++	} else if s.usageLogRepo == nil {
++		return nil, err
++	} else {
++		usage.Error = batchUsageErrorMessage(err)
++		// A rejected login still reads as one to channel monitors.
++		usage.NeedsReauth = isCredentialErrorMessage(usage.Error)
++	}
++	s.addCodexAPIWindowStats(ctx, account.ID, usage)
++	return usage, nil
++}
++
++// addCodexAPIWindowStats fills the 5 hour and weekly windows with what
++// usage_logs recorded for this account, starting where the quota's window of
++// that length started, or that long ago if its reset time is not known. Used
++// percentages and reset times stay in CodexAPIQuota.
++func (s *AccountUsageService) addCodexAPIWindowStats(ctx context.Context, accountID int64, usage *UsageInfo) {
++	if s.usageLogRepo == nil {
++		return
++	}
++	limit, fetchedAt := codexAPIAccountLimit(usage.CodexAPIQuota)
++	now := time.Now()
++	for _, window := range []struct {
++		target   **UsageProgress
++		duration time.Duration
++	}{
++		{&usage.FiveHour, 5 * time.Hour},
++		{&usage.SevenDay, 7 * 24 * time.Hour},
++	} {
++		var reset UsageProgress
++		for _, quota := range []*OpenAIRateLimitWindow{limit.PrimaryWindow, limit.SecondaryWindow} {
++			if quota == nil || time.Duration(quota.LimitWindowSeconds)*time.Second != window.duration {
++				continue
++			}
++			resetAt := quota.ResetAt
++			if resetAt <= 0 && quota.ResetAfterSeconds > 0 {
++				resetAt = fetchedAt + quota.ResetAfterSeconds
++			}
++			if resetAt > 0 {
++				at := time.Unix(resetAt, 0)
++				reset.ResetsAt = &at
++			}
++		}
++		stats, err := s.usageLogRepo.GetAccountWindowStats(ctx, accountID, codexWindowStatsStart(&reset, window.duration, now))
++		if err != nil {
++			log.Printf("Failed to get window stats for account %d: %v", accountID, err)
++			continue
+ 		}
++		*window.target = &UsageProgress{UtilizationUnknown: true, WindowStats: windowStatsFromAccountStats(stats)}
+ 	}
+-	now := time.Unix(payload.FetchedAt, 0)
+-	payload.Credits = nil
+-	return &UsageInfo{
+-		UpdatedAt:     &now,
+-		CodexAPIQuota: payload,
+-	}, nil
++}
++
++// codexAPIAccountLimit returns the account's own rate limit: the upstream's, or
++// the stored estimate, which is an additional limit without a metered feature.
++func codexAPIAccountLimit(quota *OpenAIQuotaUsage) (OpenAIRateLimit, int64) {
++	if quota == nil {
++		return OpenAIRateLimit{}, 0
++	}
++	if quota.RateLimit != nil {
++		return *quota.RateLimit, quota.FetchedAt
++	}
++	for _, additional := range quota.AdditionalRateLimits {
++		if additional.MeteredFeature == "" && additional.RateLimit != nil {
++			return *additional.RateLimit, quota.FetchedAt
++		}
++	}
++	return OpenAIRateLimit{}, quota.FetchedAt
+ }
+diff --git a/backend/internal/service/account_usage_codex_api_test.go b/backend/internal/service/account_usage_codex_api_test.go
+index d845815111f7ff88a61b60765aa83cc6c2593ba1..552915cefe90b3485f8695512dae6df33ab96c29 100644
+--- a/backend/internal/service/account_usage_codex_api_test.go
++++ b/backend/internal/service/account_usage_codex_api_test.go
+@@ -205 +205,74 @@ func TestAccountUsageCodexAPIShowsStoredEstimate(t *testing.T) {
+ }
++
++func TestAccountUsageCodexAPIWindowStats(t *testing.T) {
++	now := time.Now().Truncate(time.Second)
++	fiveReset, weeklyReset := now.Add(time.Hour), now.Add(48*time.Hour)
++	fiveHourStart, weeklyStart := fiveReset.Add(-5*time.Hour), weeklyReset.Add(-7*24*time.Hour)
++	window := func(percent, seconds int, reset time.Time) map[string]any {
++		return map[string]any{"used_percent": percent, "limit_window_seconds": seconds, "reset_at": reset.Unix()}
++	}
++	for _, tc := range []struct {
++		name       string
++		upstream   map[string]any // nil: the gateway cannot read the quota
++		estimate   map[string]any
++		fiveStart  time.Time // zero: the last 5 hours
++		wantFailed bool
++	}{
++		{
++			name: "upstream windows",
++			upstream: map[string]any{
++				"rate_limit": map[string]any{"primary_window": window(23, 18000, fiveReset), "secondary_window": window(40, 604800, weeklyReset)},
++				// Another meter's windows do not move the account's.
++				"additional_rate_limits": []any{map[string]any{"limit_name": "Spark", "metered_feature": "spark",
++					"rate_limit": map[string]any{"primary_window": window(1, 18000, fiveReset.Add(time.Hour))}}},
++			},
++			fiveStart: fiveHourStart,
++		},
++		{
++			name: "weekly estimate only",
++			estimate: map[string]any{"fetched_at": now.Unix(), "additional_rate_limits": []any{map[string]any{
++				"limit_name": "estimate", "rate_limit": map[string]any{"primary_window": window(10, 604800, weeklyReset)},
++			}}},
++		},
++		{name: "no quota at all", wantFailed: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			gateway := newCodexModelsAPIKeyTestService(&codexModelsHTTPUpstreamStub{do: func(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
++				body, err := json.Marshal(tc.upstream)
++				resp := ordinaryModelsUpstreamResponse(string(body))
++				if tc.upstream == nil {
++					resp.StatusCode = http.StatusUnauthorized
++				}
++				return resp, err
++			}})
++			account := newCodexModelsAPIKeyTestAccount("https://gateway.example")
++			account.Type = AccountTypeCodexAPI
++			if tc.estimate != nil {
++				account.Extra = map[string]any{"codex_api_quota_estimate": tc.estimate}
++			}
++			repo := &windowCostRepo{}
++			svc := ProvideAccountUsageService(codexAPIConnectionTestRepository{account: account}, repo, nil, nil, nil, nil, nil, nil, NewUsageCache(), nil, nil, gateway, nil)
++			started := time.Now()
++			usage, err := svc.GetUsage(t.Context(), account.ID)
++			require.NoError(t, err)
++			require.Len(t, repo.starts, 2)
++			if tc.fiveStart.IsZero() {
++				require.WithinDuration(t, started.Add(-5*time.Hour), repo.starts[0], time.Second)
++			} else {
++				require.True(t, tc.fiveStart.Equal(repo.starts[0]))
++			}
++			if tc.wantFailed {
++				require.Contains(t, usage.Error, "HTTP 401")
++				require.True(t, usage.NeedsReauth)
++				require.Nil(t, usage.CodexAPIQuota)
++				require.WithinDuration(t, started.Add(-7*24*time.Hour), repo.starts[1], time.Second)
++			} else {
++				require.Empty(t, usage.Error)
++				require.True(t, weeklyStart.Equal(repo.starts[1]))
++			}
++			require.True(t, usage.FiveHour.UtilizationUnknown)
++			require.Equal(t, 1.0, usage.FiveHour.WindowStats.Cost)
++			require.Equal(t, 2.0, usage.SevenDay.WindowStats.Cost)
++		})
++	}
++}
+diff --git a/frontend/src/components/account/AccountUsageCell.vue b/frontend/src/components/account/AccountUsageCell.vue
+index 856a2b9960e8ee977491fae5e98db241c79a4ad8..1e75cdb63e2522c92c354359a055af65f57196ea 100644
+--- a/frontend/src/components/account/AccountUsageCell.vue
++++ b/frontend/src/components/account/AccountUsageCell.vue
+@@ -135,3 +135,4 @@
+       <div v-else-if="error" class="max-w-[200px] truncate text-xs text-red-500" :title="error">{{ error }}</div>
+-      <div v-else-if="codexAPIQuotaGroups.length" class="space-y-1">
++      <div v-else class="space-y-1">
++        <div v-if="usageInfo?.error" class="max-w-[200px] truncate text-xs text-red-500" :title="usageInfo.error">{{ usageInfo.error }}</div>
+         <div v-for="(group, index) in codexAPIQuotaGroups" :key="index" class="space-y-1">
+@@ -141,7 +142,9 @@
+             :key="windowIndex"
+-            :label="codexAPIWindowLabel(window.limit_window_seconds)"
++            :label="window.label"
+             label-width="auto"
+             :utilization="window.used_percent"
++            :utilization-unknown="window.rolling"
+             :resets-at="window.resetsAt"
+-            :title="window.resetTitle"
++            :window-stats="window.windowStats"
++            :title="window.title"
+             :color="windowIndex === 0 ? 'indigo' : 'emerald'"
+@@ -149,4 +152,4 @@
+         </div>
++        <div v-if="!codexAPIQuotaGroups.length && !usageInfo?.error" class="text-xs text-gray-400">-</div>
+       </div>
+-      <div v-else class="text-xs text-gray-400">-</div>
+     </template>
+@@ -908,9 +911,18 @@ const isCodexAPI = computed(() => props.account.platform === 'openai' && props.a
+ 
++// window_stats is what Sub2API recorded for this account. It goes on the bars of
++// the account's own limit: the upstream's, or the stored estimate, which is an
++// additional limit without a metered feature. A 5h or 7d window that limit
++// lacks is shown as the last 5h or 7d, without a percentage.
+ const codexAPIQuotaGroups = computed(() => {
+   const quota = usageInfo.value?.codex_api_quota
+-  return [
+-    { name: '', rateLimit: quota?.rate_limit },
++  const recorded = [
++    { seconds: 18000, stats: usageInfo.value?.five_hour?.window_stats },
++    { seconds: 604800, stats: usageInfo.value?.seven_day?.window_stats }
++  ]
++  const groups = [
++    { name: '', rateLimit: quota?.rate_limit, isAccount: true },
+     ...(quota?.additional_rate_limits ?? []).map(limit => ({
+       name: limit.limit_name || limit.metered_feature,
+-      rateLimit: limit.rate_limit
++      rateLimit: limit.rate_limit,
++      isAccount: !quota?.rate_limit && !limit.metered_feature
+     }))
+@@ -918,2 +930,3 @@ const codexAPIQuotaGroups = computed(() => {
+     name: group.name,
++    isAccount: group.isAccount,
+     windows: [group.rateLimit?.primary_window, group.rateLimit?.secondary_window]
+@@ -922,5 +935,39 @@ const codexAPIQuotaGroups = computed(() => {
+         const resetsAt = codexAPIResetAt(window)
+-        return { ...window, resetsAt, resetTitle: resetsAt ? new Date(resetsAt).toLocaleString() : undefined }
++        return {
++          limit_window_seconds: window.limit_window_seconds,
++          used_percent: window.used_percent,
++          label: codexAPIWindowLabel(window.limit_window_seconds),
++          rolling: false,
++          resetsAt,
++          title: resetsAt ? new Date(resetsAt).toLocaleString() : undefined,
++          windowStats: group.isAccount
++            ? recorded.find(({ seconds }) => seconds === window.limit_window_seconds)?.stats
++            : undefined
++        }
+       })
+-  })).filter(group => group.windows.length > 0)
++  }))
++
++  let account = groups.find(group => group.isAccount && group.windows.length > 0)
++  // A restricted admin gets the sums but no quota to place them against.
++  const rolling = (quota || usageInfo.value?.error ? recorded : [])
++    .filter(({ seconds, stats }) => stats && !account?.windows.some(window => window.limit_window_seconds === seconds))
++    .map(({ seconds, stats }) => {
++      const window = codexAPIWindowLabel(seconds)
++      return {
++        limit_window_seconds: seconds,
++        used_percent: 0,
++        label: t('admin.accounts.usageWindow.rollingWindow', { window }),
++        rolling: true,
++        resetsAt: undefined,
++        title: t('admin.accounts.usageWindow.rollingWindowTooltip', { window }),
++        windowStats: stats
++      }
++    })
++  if (rolling.length > 0) {
++    if (!account) {
++      account = groups[0]
++    }
++    account.windows = [...account.windows, ...rolling].sort((a, b) => a.limit_window_seconds - b.limit_window_seconds)
++  }
++  return groups.filter(group => group.windows.length > 0)
+ })
+diff --git a/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts b/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
+index 3cfc60a50e47816b321774168f9cce087f664b50..9d1ce4c99584fcabea37cf3e676b8de2c07256e3 100644
+--- a/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
++++ b/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
+@@ -424,2 +424,49 @@ describe('AccountUsageCell', () => {
+ 
++  it('shows recorded window usage on the Codex API account limit and marks windows it lacks', async () => {
++    const stats = (requests: number) => ({ requests, tokens: requests * 1000, cost: requests, user_cost: requests })
++    const recorded = {
++      five_hour: { utilization: 0, utilization_unknown: true, window_stats: stats(5) },
++      seven_day: { utilization: 0, utilization_unknown: true, window_stats: stats(7) }
++    }
++    const window = (seconds: number) => ({ used_percent: 10, limit_window_seconds: seconds, reset_after_seconds: 60, reset_at: 1793970000 })
++    const bars = async (id: number, response: Record<string, unknown>) => {
++      getUsage.mockResolvedValue({ ...recorded, ...response })
++      const wrapper = mount(AccountUsageCell, {
++        props: { account: makeAccount({ id, platform: 'openai', type: 'codex-api' }) },
++        global: { stubs: { OpenAIQuotaResetCell: true } }
++      })
++      await flushPromises()
++      const found = wrapper.findAllComponents({ name: 'UsageProgressBar' }).map(bar => bar.props())
++      const text = wrapper.text()
++      wrapper.unmount()
++      return { found, text }
++    }
++
++    // Upstream windows carry the account's usage; another meter's do not.
++    const upstream = await bars(9110, { codex_api_quota: {
++      fetched_at: 1793966400,
++      rate_limit: { primary_window: window(18000), secondary_window: window(604800) },
++      additional_rate_limits: [{ limit_name: 'Spark', metered_feature: 'spark', rate_limit: { primary_window: window(18000) } }]
++    } })
++    expect(upstream.found.map(bar => bar.windowStats?.requests)).toEqual([5, 7, undefined])
++    expect(upstream.found.map(bar => bar.utilizationUnknown)).toEqual([false, false, false])
++
++    // A weekly-only estimate gets the last 5 hours in front, without a percentage.
++    const weekly = await bars(9111, { codex_api_quota: {
++      fetched_at: 1793966400,
++      additional_rate_limits: [{ limit_name: 'estimate', metered_feature: '', rate_limit: { primary_window: window(604800) } }]
++    } })
++    expect(weekly.found).toHaveLength(2)
++    expect(weekly.found[0]).toMatchObject({ label: 'admin.accounts.usageWindow.rollingWindow', utilizationUnknown: true, windowStats: stats(5) })
++    expect(weekly.found[1]).toMatchObject({ label: '7d', utilization: 10, utilizationUnknown: false, windowStats: stats(7) })
++
++    // An unreadable quota keeps its error next to both recorded windows.
++    const unread = await bars(9112, { error: 'Codex API usage returned HTTP 401' })
++    expect(unread.found.map(bar => [bar.utilizationUnknown, bar.windowStats?.requests])).toEqual([[true, 5], [true, 7]])
++    expect(unread.text).toContain('HTTP 401')
++
++    // Sums without a quota or an error come from a restricted view of one.
++    expect((await bars(9113, {})).found).toHaveLength(0)
++  })
++
+   it('uses actual Codex API durations and derives reset time when only a countdown is available', async () => {
+diff --git a/frontend/src/i18n/locales/en/admin/accounts.ts b/frontend/src/i18n/locales/en/admin/accounts.ts
+index 6acc84b34bbce7d416d4580eee6dc4e0a3af415e..6b1f0bebd06847a7673d236a8e496101e39bd2bd 100644
+--- a/frontend/src/i18n/locales/en/admin/accounts.ts
++++ b/frontend/src/i18n/locales/en/admin/accounts.ts
+@@ -1830,2 +1830,4 @@ export default {
+         passiveSampled: 'Passive',
++        rollingWindow: 'last {window}',
++        rollingWindowTooltip: 'No {window} quota reading: usage of the last {window}',
+         activeQuery: 'Query',
+diff --git a/frontend/src/i18n/locales/zh/admin/accounts.ts b/frontend/src/i18n/locales/zh/admin/accounts.ts
+index eca660d0e1fa2ac7457bee87402573d38eb8de75..9cc6b8a75c64266f6cf9273f8b359cd56edd8420 100644
+--- a/frontend/src/i18n/locales/zh/admin/accounts.ts
++++ b/frontend/src/i18n/locales/zh/admin/accounts.ts
+@@ -577,2 +577,4 @@ export default {
+         passiveSampled: '被动采样',
++        rollingWindow: '近 {window}',
++        rollingWindowTooltip: '没有 {window} 的额度读数：这里是最近 {window} 的用量',
+         activeQuery: '查询',
