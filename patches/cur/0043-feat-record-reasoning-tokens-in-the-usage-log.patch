@@ -1,0 +1,392 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sub2api-patch automation <actions@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 05:02:41 +0000
+Subject: [PATCH 43/43] feat: record reasoning tokens in the usage log
+
+usage_logs.reasoning_tokens holds the part of output_tokens that the upstream
+reports as reasoning, for streamed and buffered responses, WebSocket turns and
+compaction. It is NULL when the upstream reports none, which keeps it apart
+from a reported 0. Billing is unchanged.
+---
+ .../repository/usage_log_repo_insert.go       | 15 +++++++--
+ .../usage_log_repo_insert_shape_unit_test.go  | 19 ++++++++++++
+ .../usage_log_repo_request_type_test.go       |  2 ++
+ .../internal/service/codex_api_usage_test.go  | 29 +++++++++++++++++
+ .../service/codex_video_read_bridge.go        |  2 ++
+ .../internal/service/openai_gateway_grok.go   |  2 ++
+ .../service/openai_gateway_messages.go        |  4 +++
+ .../openai_gateway_record_usage_test.go       | 28 +++++++++++++++++
+ .../openai_gateway_response_handling.go       | 11 +++++++
+ .../service/openai_gateway_service.go         |  4 +++
+ .../internal/service/openai_gateway_usage.go  |  1 +
+ .../service/openai_ws_v2/passthrough_relay.go | 31 +++++++++++++++++--
+ .../openai_ws_v2/passthrough_relay_test.go    | 27 ++++++++++++++++
+ .../openai_ws_v2_passthrough_adapter.go       |  2 ++
+ backend/internal/service/usage_log.go         |  4 +++
+ .../901_usage_logs_reasoning_tokens.sql       |  6 ++++
+ 16 files changed, 183 insertions(+), 4 deletions(-)
+
+diff --git a/backend/internal/repository/usage_log_repo_insert.go b/backend/internal/repository/usage_log_repo_insert.go
+index eff958cc8fa599f4acc9d5c827403df98500b788..92e1b6dee1af86cb839385bdb9e3a5f45fad6757 100644
+--- a/backend/internal/repository/usage_log_repo_insert.go
++++ b/backend/internal/repository/usage_log_repo_insert.go
+@@ -84,2 +84,3 @@ var usageLogInsertArgTypes = [...]string{
+ 	"numeric",     // account_stats_cost
++	"integer",     // reasoning_tokens
+ 	"text",        // upstream_request_id
+@@ -287,2 +288,3 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
+ 			account_stats_cost,
++			reasoning_tokens,
+ 			upstream_request_id,
+@@ -299,3 +301,3 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
+ 			$20, $21, $22, $23, $24, $25,
+-			$26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64
++			$26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65
+ 		)
+@@ -749,2 +751,3 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
+ 			account_stats_cost,
++			reasoning_tokens,
+ 			upstream_request_id,
+@@ -846,2 +849,3 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
+ 				account_stats_cost,
++				reasoning_tokens,
+ 				upstream_request_id,
+@@ -912,2 +916,3 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
+ 				account_stats_cost,
++				reasoning_tokens,
+ 				upstream_request_id,
+@@ -1018,2 +1023,3 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
+ 			account_stats_cost,
++			reasoning_tokens,
+ 			upstream_request_id,
+@@ -1110,2 +1116,3 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
+ 			account_stats_cost,
++			reasoning_tokens,
+ 			upstream_request_id,
+@@ -1176,2 +1183,3 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
+ 			account_stats_cost,
++			reasoning_tokens,
+ 			upstream_request_id,
+@@ -1250,2 +1258,3 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared
+ 			account_stats_cost,
++			reasoning_tokens,
+ 			upstream_request_id,
+@@ -1262,3 +1271,3 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared
+ 			$20, $21, $22, $23, $24, $25,
+-			$26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64
++			$26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65
+ 		)
+@@ -1306,2 +1315,3 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
+ 	sessionID := nullString(log.SessionID)
++	reasoningTokens := nullInt(log.ReasoningTokens)
+ 	requestedModel := strings.TrimSpace(log.RequestedModel)
+@@ -1383,2 +1393,3 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
+ 			log.AccountStatsCost, // account_stats_cost
++			reasoningTokens,      // reasoning_tokens
+ 			upstreamRequestID,    // upstream_request_id
+diff --git a/backend/internal/repository/usage_log_repo_insert_shape_unit_test.go b/backend/internal/repository/usage_log_repo_insert_shape_unit_test.go
+index 132a4ebc4a25640cd1f35f8266f67043127d3508..e079bf89faf81a5b9c8886e622321c3dc388615d 100644
+--- a/backend/internal/repository/usage_log_repo_insert_shape_unit_test.go
++++ b/backend/internal/repository/usage_log_repo_insert_shape_unit_test.go
+@@ -145 +145,20 @@ func TestPrepareUsageLogInsert_UpstreamRequestIDArgWiring(t *testing.T) {
+ }
++
++// TestPrepareUsageLogInsert_ReasoningTokensArgWiring keeps an unreported count
++// (NULL) apart from a reported zero.
++func TestPrepareUsageLogInsert_ReasoningTokensArgWiring(t *testing.T) {
++	zero, some := 0, 7
++	for _, tc := range []struct {
++		value *int
++		want  sql.NullInt64
++	}{
++		{nil, sql.NullInt64{}},
++		{&zero, sql.NullInt64{Valid: true}},
++		{&some, sql.NullInt64{Int64: 7, Valid: true}},
++	} {
++		prepared := prepareUsageLogInsert(&service.UsageLog{ReasoningTokens: tc.value})
++		idx := len(prepared.args) - 7
++		require.Equal(t, tc.want, prepared.args[idx])
++		require.Equal(t, "integer", usageLogInsertArgTypes[idx])
++	}
++}
+diff --git a/backend/internal/repository/usage_log_repo_request_type_test.go b/backend/internal/repository/usage_log_repo_request_type_test.go
+index 4afb118c2e905287221929b5dcd75a527ad5fa78..75e5af43e8928d9b1996a6c529443a158a7d684d 100644
+--- a/backend/internal/repository/usage_log_repo_request_type_test.go
++++ b/backend/internal/repository/usage_log_repo_request_type_test.go
+@@ -101,2 +101,3 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
+ 			sqlmock.AnyArg(), // account_stats_cost
++			sqlmock.AnyArg(), // reasoning_tokens
+ 			sqlmock.AnyArg(), // upstream_request_id
+@@ -198,2 +199,3 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
+ 			sqlmock.AnyArg(), // account_stats_cost
++			sqlmock.AnyArg(), // reasoning_tokens
+ 			sqlmock.AnyArg(), // upstream_request_id
+diff --git a/backend/internal/service/codex_api_usage_test.go b/backend/internal/service/codex_api_usage_test.go
+index 9721a489f046d18c2b5ffef0650387950f2f393d..f41322564b3f7b18595829513cb0293237670af3 100644
+--- a/backend/internal/service/codex_api_usage_test.go
++++ b/backend/internal/service/codex_api_usage_test.go
+@@ -236 +236,30 @@ func TestCodexAPIUsageObserverOversizeTailRetainsUsage(t *testing.T) {
+ }
++
++func TestCodexAPIUsageObserverReasoningTokens(t *testing.T) {
++	number := func(v int) *int { return &v }
++	for name, tc := range map[string]struct {
++		details string
++		want    *int
++	}{
++		"reported": {`,"output_tokens_details":{"reasoning_tokens":7}`, number(7)},
++		"zero":     {`,"output_tokens_details":{"reasoning_tokens":0}`, number(0)},
++		"absent":   {``, nil},
++		"null":     {`,"output_tokens_details":{"reasoning_tokens":null}`, nil},
++	} {
++		t.Run(name, func(t *testing.T) {
++			usage := `{"input_tokens":20,"output_tokens":9` + tc.details + `}`
++			for contentType, body := range map[string]string{
++				"application/json":  `{"id":"response","usage":` + usage + `}`,
++				"text/event-stream": "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response\",\"usage\":" + usage + "}}\n\n",
++			} {
++				observer := NewCodexAPIUsageObserver(contentType, "")
++				_, err := observer.Write([]byte(body))
++				require.NoError(t, err)
++				result, ok := observer.Result()
++				require.True(t, ok, contentType)
++				require.Equal(t, tc.want, result.Usage.ReasoningTokens, contentType)
++				require.Equal(t, 9, result.Usage.OutputTokens, contentType)
++			}
++		})
++	}
++}
+diff --git a/backend/internal/service/codex_video_read_bridge.go b/backend/internal/service/codex_video_read_bridge.go
+index 645d485ac98796e4f42447d5e8e7b4bf9e00136c..1d5348abdc95352426e71e7aba872bd5080d51a0 100644
+--- a/backend/internal/service/codex_video_read_bridge.go
++++ b/backend/internal/service/codex_video_read_bridge.go
+@@ -20,2 +20,3 @@ import (
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
++	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
+ 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
+@@ -2121,2 +2122,3 @@ func accumulateOpenAIUsage(dst *OpenAIUsage, add OpenAIUsage) {
+ 	dst.OutputTokens += add.OutputTokens
++	dst.ReasoningTokens = openaiwsv2.AddReasoningTokens(dst.ReasoningTokens, add.ReasoningTokens)
+ 	dst.CacheCreationInputTokens += add.CacheCreationInputTokens
+diff --git a/backend/internal/service/openai_gateway_grok.go b/backend/internal/service/openai_gateway_grok.go
+index 73ec29110cc5c8f59abe99805c42ebcf95d620dc..98d49cdbfe02b372a5ec7d96fd157346eba44b58 100644
+--- a/backend/internal/service/openai_gateway_grok.go
++++ b/backend/internal/service/openai_gateway_grok.go
+@@ -16,2 +16,3 @@ import (
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
++	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
+ 	"github.com/gin-gonic/gin"
+@@ -1624,2 +1625,3 @@ func addOpenAIUsage(dst *OpenAIUsage, usage OpenAIUsage) {
+ 	dst.OutputTokens += usage.OutputTokens
++	dst.ReasoningTokens = openaiwsv2.AddReasoningTokens(dst.ReasoningTokens, usage.ReasoningTokens)
+ 	dst.CacheCreationInputTokens += usage.CacheCreationInputTokens
+diff --git a/backend/internal/service/openai_gateway_messages.go b/backend/internal/service/openai_gateway_messages.go
+index 8d3604f12fa11110c1b948c3478ca78fdde6bd94..baa5d1b396caf2a31370beb79e8ef40984931138 100644
+--- a/backend/internal/service/openai_gateway_messages.go
++++ b/backend/internal/service/openai_gateway_messages.go
+@@ -1675,2 +1675,6 @@ func copyOpenAIUsageFromResponsesUsage(usage *apicompat.ResponsesUsage) OpenAIUs
+ 	}
++	if usage.OutputTokensDetails != nil {
++		reasoning := usage.OutputTokensDetails.ReasoningTokens
++		result.ReasoningTokens = &reasoning
++	}
+ 	return result
+diff --git a/backend/internal/service/openai_gateway_record_usage_test.go b/backend/internal/service/openai_gateway_record_usage_test.go
+index d7717a44dee228ae060f721bac5e4c739b3563ed..907815004c5eef0c7b375a37271c8532853cbea2 100644
+--- a/backend/internal/service/openai_gateway_record_usage_test.go
++++ b/backend/internal/service/openai_gateway_record_usage_test.go
+@@ -3476 +3476,29 @@ func TestOpenAIGatewayServiceRecordUsage_APIKeyCodexRelayOptInPreservesFreeOpenA
+ }
++
++func TestOpenAIGatewayServiceRecordUsage_ReasoningTokensAreStoredNotBilledAgain(t *testing.T) {
++	record := func(reasoning *int) *UsageLog {
++		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
++		svc := newOpenAIRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
++		require.NoError(t, svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
++			Result: &OpenAIForwardResult{
++				RequestID: "resp_reasoning",
++				Usage:     OpenAIUsage{InputTokens: 100, OutputTokens: 50, ReasoningTokens: reasoning},
++				Model:     "gpt-5.1",
++				Duration:  time.Second,
++			},
++			APIKey:  &APIKey{ID: 1000, Group: &Group{RateMultiplier: 1}},
++			User:    &User{ID: 2000},
++			Account: &Account{ID: 3000, Type: AccountTypeAPIKey},
++		}))
++		require.NotNil(t, usageRepo.lastLog)
++		return usageRepo.lastLog
++	}
++
++	reasoning := 40
++	with, without := record(&reasoning), record(nil)
++	require.Equal(t, &reasoning, with.ReasoningTokens)
++	require.Nil(t, without.ReasoningTokens)
++	require.Equal(t, 50, with.OutputTokens)
++	require.Positive(t, with.TotalCost)
++	require.Equal(t, without.TotalCost, with.TotalCost)
++}
+diff --git a/backend/internal/service/openai_gateway_response_handling.go b/backend/internal/service/openai_gateway_response_handling.go
+index 02b9baa9609e98654473e71fcf95d3fbd8442a9c..f06d73234be665fa1be0625b5a331bc01f52e188 100644
+--- a/backend/internal/service/openai_gateway_response_handling.go
++++ b/backend/internal/service/openai_gateway_response_handling.go
+@@ -1430,2 +1430,5 @@ func mergeOpenAIUsageNonZero(dst *OpenAIUsage, src OpenAIUsage) {
+ 	}
++	if src.ReasoningTokens != nil {
++		dst.ReasoningTokens = src.ReasoningTokens
++	}
+ 	if src.CacheCreationInputTokens > 0 {
+@@ -1807,2 +1810,9 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
+ 	}
++	// A reported zero is kept apart from an upstream that reports nothing.
++	var reportedReasoning *int
++	if reasoningTokens > 0 ||
++		value.Get("output_tokens_details.reasoning_tokens").Type == gjson.Number ||
++		value.Get("completion_tokens_details.reasoning_tokens").Type == gjson.Number {
++		reportedReasoning = &reasoningTokens
++	}
+ 	cacheReadTokens := openAICacheReadTokensFromUsage(value)
+@@ -1825,2 +1835,3 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
+ 		OutputTokens:                int(outputTokens),
++		ReasoningTokens:             reportedReasoning,
+ 		CacheCreationInputTokens:    cacheCreationTokens,
+diff --git a/backend/internal/service/openai_gateway_service.go b/backend/internal/service/openai_gateway_service.go
+index 62a42ed0eb77413b5c0e51451519b3bcaad421a8..d3012a23ce6612cf25aa9b5608c3b54b2c500f89 100644
+--- a/backend/internal/service/openai_gateway_service.go
++++ b/backend/internal/service/openai_gateway_service.go
+@@ -237,2 +237,6 @@ type OpenAIUsage struct {
+ 
++	// ReasoningTokens is already counted in OutputTokens; nil when the
++	// upstream does not say.
++	ReasoningTokens *int `json:"reasoning_tokens,omitempty"`
++
+ 	// Per-turn service-tier metadata for multi-turn loops (e.g. server-side video_read)
+diff --git a/backend/internal/service/openai_gateway_usage.go b/backend/internal/service/openai_gateway_usage.go
+index cbbb28d52b74764c66087756d816732133665372..76f77f59847beea26b9c8a4397c7e8820f94fb7d 100644
+--- a/backend/internal/service/openai_gateway_usage.go
++++ b/backend/internal/service/openai_gateway_usage.go
+@@ -582,2 +582,3 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
+ 		OutputTokens:             result.Usage.OutputTokens,
++		ReasoningTokens:          result.Usage.ReasoningTokens,
+ 		CacheCreationTokens:      result.Usage.CacheCreationInputTokens,
+diff --git a/backend/internal/service/openai_ws_v2/passthrough_relay.go b/backend/internal/service/openai_ws_v2/passthrough_relay.go
+index b0a4cb4e517f088b1180efd908dde33f6857dd6b..df85e3c60b9260133fd4f0bc0f570419dcabb309 100644
+--- a/backend/internal/service/openai_ws_v2/passthrough_relay.go
++++ b/backend/internal/service/openai_ws_v2/passthrough_relay.go
+@@ -38,2 +38,3 @@ type Usage struct {
+ 	OutputTokens             int
++	ReasoningTokens          *int // nil when the upstream does not say
+ 	CacheCreationInputTokens int
+@@ -1197,5 +1198,13 @@ func parseUsageAndAccumulate(
+ 	)
+-	reasoningTokens := usageResult.Get("output_tokens_details.reasoning_tokens").Int()
++	reasoningResult := usageResult.Get("output_tokens_details.reasoning_tokens")
++	reasoningTokens := reasoningResult.Int()
+ 	if reasoningTokens == 0 {
+-		reasoningTokens = usageResult.Get("completion_tokens_details.reasoning_tokens").Int()
++		if completion := usageResult.Get("completion_tokens_details.reasoning_tokens"); completion.Exists() {
++			reasoningResult, reasoningTokens = completion, completion.Int()
++		}
++	}
++	var reportedReasoning *int
++	if reasoningResult.Type == gjson.Number && reasoningTokens >= 0 {
++		value := int(reasoningTokens)
++		reportedReasoning = &value
+ 	}
+@@ -1210,2 +1219,3 @@ func parseUsageAndAccumulate(
+ 		OutputTokens:             outputTokens,
++		ReasoningTokens:          reportedReasoning,
+ 		CacheCreationInputTokens: openAICacheCreationTokensFromUsage(usageResult),
+@@ -1286,2 +1296,15 @@ func relayUsageHasTokens(usage Usage) bool {
+ 
++// AddReasoningTokens sums reasoning tokens across turns. The sum is nil only
++// when no turn reported any.
++func AddReasoningTokens(total, turn *int) *int {
++	if turn == nil {
++		return total
++	}
++	sum := *turn
++	if total != nil {
++		sum += *total
++	}
++	return &sum
++}
++
+ func mergeRelayUsageNonZero(dst *Usage, src Usage) {
+@@ -1296,2 +1319,5 @@ func mergeRelayUsageNonZero(dst *Usage, src Usage) {
+ 	}
++	if src.ReasoningTokens != nil {
++		dst.ReasoningTokens = src.ReasoningTokens
++	}
+ 	if src.CacheCreationInputTokens > 0 {
+@@ -1318,2 +1344,3 @@ func finalizeRelayTurnUsage(state *relayState) Usage {
+ 	state.usage.OutputTokens += turnUsage.OutputTokens
++	state.usage.ReasoningTokens = AddReasoningTokens(state.usage.ReasoningTokens, turnUsage.ReasoningTokens)
+ 	state.usage.CacheCreationInputTokens += turnUsage.CacheCreationInputTokens
+diff --git a/backend/internal/service/openai_ws_v2/passthrough_relay_test.go b/backend/internal/service/openai_ws_v2/passthrough_relay_test.go
+index 8186025cec8058e9ba7e5f9c6645a788ada27693..b0908dfd08dd957d688496177529d333975d9c4d 100644
+--- a/backend/internal/service/openai_ws_v2/passthrough_relay_test.go
++++ b/backend/internal/service/openai_ws_v2/passthrough_relay_test.go
+@@ -1639 +1639,28 @@ func TestRelay_IsFirstTokenEventDecidesEveryTurnFirstToken(t *testing.T) {
+ }
++
++func TestRelay_ReasoningTokensPerTurnAndInTotal(t *testing.T) {
++	t.Parallel()
++
++	completed := func(id, details string) passthroughTestFrame {
++		return passthroughTestFrame{
++			msgType: coderws.MessageText,
++			payload: []byte(`{"type":"response.completed","response":{"id":"` + id + `","usage":{"input_tokens":7,"output_tokens":9` + details + `}}}`),
++		}
++	}
++	upstreamConn := newPassthroughTestFrameConn([]passthroughTestFrame{
++		completed("resp_1", `,"output_tokens_details":{"reasoning_tokens":5}`),
++		completed("resp_2", ``),
++		completed("resp_3", `,"output_tokens_details":{"reasoning_tokens":0}`),
++	}, true)
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++
++	var turns []*int
++	result, relayExit := Relay(ctx, newPassthroughTestFrameConn(nil, false), upstreamConn,
++		[]byte(`{"type":"response.create","model":"gpt-5.3-codex","input":[]}`),
++		RelayOptions{OnTurnComplete: func(turn RelayTurnResult) { turns = append(turns, turn.Usage.ReasoningTokens) }})
++	require.Nil(t, relayExit)
++	five, zero := 5, 0
++	require.Equal(t, []*int{&five, nil, &zero}, turns)
++	require.Equal(t, &five, result.Usage.ReasoningTokens)
++}
+diff --git a/backend/internal/service/openai_ws_v2_passthrough_adapter.go b/backend/internal/service/openai_ws_v2_passthrough_adapter.go
+index 1016b1b201f27d5b25e55ef025af4f545a542182..70693bc6a84c9301901fc4455ab632c48dc4888c 100644
+--- a/backend/internal/service/openai_ws_v2_passthrough_adapter.go
++++ b/backend/internal/service/openai_ws_v2_passthrough_adapter.go
+@@ -1415,2 +1415,3 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
+ 						OutputTokens:             turn.Usage.OutputTokens,
++						ReasoningTokens:          turn.Usage.ReasoningTokens,
+ 						CacheCreationInputTokens: turn.Usage.CacheCreationInputTokens,
+@@ -1570,2 +1571,3 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
+ 			OutputTokens:             relayResult.Usage.OutputTokens,
++			ReasoningTokens:          relayResult.Usage.ReasoningTokens,
+ 			CacheCreationInputTokens: relayResult.Usage.CacheCreationInputTokens,
+diff --git a/backend/internal/service/usage_log.go b/backend/internal/service/usage_log.go
+index fd54fe8526a43663371a18bf523f10d6b83bb661..1f14cf5352d624ace49df7f6d2f171fdc4de8baa 100644
+--- a/backend/internal/service/usage_log.go
++++ b/backend/internal/service/usage_log.go
+@@ -164,2 +164,6 @@ type UsageLog struct {
+ 
++	// ReasoningTokens is the part of OutputTokens the upstream reports as
++	// reasoning; nil when it does not say.
++	ReasoningTokens *int
++
+ 	InputCost                 float64
+diff --git a/backend/migrations/901_usage_logs_reasoning_tokens.sql b/backend/migrations/901_usage_logs_reasoning_tokens.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5d2b386fc1a8755ca116477579df4f555899b3f
+--- /dev/null
++++ b/backend/migrations/901_usage_logs_reasoning_tokens.sql
+@@ -0,0 +1,6 @@
++-- The part of output_tokens that the upstream reports as reasoning. NULL when it
++-- reports none, which is kept apart from a reported 0. Billing ignores it.
++-- A nullable column without a default does not rewrite the table; the lock
++-- timeout keeps a busy table from queueing every later statement behind it.
++SET LOCAL lock_timeout = '5s';
++ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS reasoning_tokens INTEGER;
