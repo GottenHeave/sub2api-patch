@@ -234,3 +234,32 @@ func TestCodexAPIUsageObserverOversizeTailRetainsUsage(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 8, result.Usage.InputTokens)
 }
+
+func TestCodexAPIUsageObserverReasoningTokens(t *testing.T) {
+	number := func(v int) *int { return &v }
+	for name, tc := range map[string]struct {
+		details string
+		want    *int
+	}{
+		"reported": {`,"output_tokens_details":{"reasoning_tokens":7}`, number(7)},
+		"zero":     {`,"output_tokens_details":{"reasoning_tokens":0}`, number(0)},
+		"absent":   {``, nil},
+		"null":     {`,"output_tokens_details":{"reasoning_tokens":null}`, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			usage := `{"input_tokens":20,"output_tokens":9` + tc.details + `}`
+			for contentType, body := range map[string]string{
+				"application/json":  `{"id":"response","usage":` + usage + `}`,
+				"text/event-stream": "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response\",\"usage\":" + usage + "}}\n\n",
+			} {
+				observer := NewCodexAPIUsageObserver(contentType, "")
+				_, err := observer.Write([]byte(body))
+				require.NoError(t, err)
+				result, ok := observer.Result()
+				require.True(t, ok, contentType)
+				require.Equal(t, tc.want, result.Usage.ReasoningTokens, contentType)
+				require.Equal(t, 9, result.Usage.OutputTokens, contentType)
+			}
+		})
+	}
+}

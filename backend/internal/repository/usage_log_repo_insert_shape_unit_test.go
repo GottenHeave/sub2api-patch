@@ -143,3 +143,22 @@ func TestPrepareUsageLogInsert_UpstreamRequestIDArgWiring(t *testing.T) {
 
 	require.Contains(t, usageLogSelectColumns, "upstream_request_id")
 }
+
+// TestPrepareUsageLogInsert_ReasoningTokensArgWiring keeps an unreported count
+// (NULL) apart from a reported zero.
+func TestPrepareUsageLogInsert_ReasoningTokensArgWiring(t *testing.T) {
+	zero, some := 0, 7
+	for _, tc := range []struct {
+		value *int
+		want  sql.NullInt64
+	}{
+		{nil, sql.NullInt64{}},
+		{&zero, sql.NullInt64{Valid: true}},
+		{&some, sql.NullInt64{Int64: 7, Valid: true}},
+	} {
+		prepared := prepareUsageLogInsert(&service.UsageLog{ReasoningTokens: tc.value})
+		idx := len(prepared.args) - 7
+		require.Equal(t, tc.want, prepared.args[idx])
+		require.Equal(t, "integer", usageLogInsertArgTypes[idx])
+	}
+}

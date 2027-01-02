@@ -1428,6 +1428,9 @@ func mergeOpenAIUsageNonZero(dst *OpenAIUsage, src OpenAIUsage) {
 	if src.OutputTokens > 0 {
 		dst.OutputTokens = src.OutputTokens
 	}
+	if src.ReasoningTokens != nil {
+		dst.ReasoningTokens = src.ReasoningTokens
+	}
 	if src.CacheCreationInputTokens > 0 {
 		dst.CacheCreationInputTokens = src.CacheCreationInputTokens
 		dst.CacheCreation30mInputTokens = src.CacheCreation30mInputTokens
@@ -1805,6 +1808,13 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 			inputTokens, outputTokens, value.Get("total_tokens").Int(), int64(reasoningTokens),
 		)
 	}
+	// A reported zero is kept apart from an upstream that reports nothing.
+	var reportedReasoning *int
+	if reasoningTokens > 0 ||
+		value.Get("output_tokens_details.reasoning_tokens").Type == gjson.Number ||
+		value.Get("completion_tokens_details.reasoning_tokens").Type == gjson.Number {
+		reportedReasoning = &reasoningTokens
+	}
 	cacheReadTokens := openAICacheReadTokensFromUsage(value)
 	cacheCreationTokens := openAICacheCreationTokensFromUsage(value)
 	cache30m, cache12h := openAICacheCreationTTLTokensFromUsage(value, cacheCreationTokens)
@@ -1823,6 +1833,7 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 		InputTokens:                 int(inputTokens),
 		ImageInputTokens:            imageInputTokens,
 		OutputTokens:                int(outputTokens),
+		ReasoningTokens:             reportedReasoning,
 		CacheCreationInputTokens:    cacheCreationTokens,
 		CacheCreation30mInputTokens: cache30m,
 		CacheCreation12hInputTokens: cache12h,
