@@ -1,0 +1,366 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ovler <44089074+Ovler-Young@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 10:45:21 +0000
+Subject: [PATCH 45/45] feat: show the estimated window quota of Codex API
+ accounts in USD
+
+An outside job that estimates an account's quota can store, by window
+length in seconds, what was spent and what fills the window, in USD of its
+own unit (extra.codex_api_quota_usd). The account page shows "used / total"
+under the account's 5h and 7d bars, labelled as estimated quota and apart
+from the recorded costs, and says so when the window's start is assumed.
+It is shown whether the quota itself was read from the gateway or not.
+---
+ .../admin/custom_admin_key_statistics.go      |  1 +
+ .../admin/custom_admin_key_statistics_test.go |  3 +-
+ .../service/account_usage_codex_api.go        | 33 +++++++++--
+ .../service/account_usage_codex_api_test.go   | 12 ++++
+ .../internal/service/account_usage_service.go | 10 ++++
+ .../components/account/AccountUsageCell.vue   | 59 ++++++++++++-------
+ .../__tests__/AccountUsageCell.spec.ts        |  9 +++
+ .../src/i18n/locales/en/admin/accounts.ts     |  4 ++
+ .../src/i18n/locales/zh/admin/accounts.ts     |  4 ++
+ frontend/src/types/index.ts                   |  7 +++
+ 10 files changed, 115 insertions(+), 27 deletions(-)
+
+diff --git a/backend/internal/handler/admin/custom_admin_key_statistics.go b/backend/internal/handler/admin/custom_admin_key_statistics.go
+index 798d8d7e923540c268d0664089b1361ba4ea25fb..4877e12c1673c9923f9c54a7a5dc2994d7e0a42e 100644
+--- a/backend/internal/handler/admin/custom_admin_key_statistics.go
++++ b/backend/internal/handler/admin/custom_admin_key_statistics.go
+@@ -173,6 +173,7 @@ func scopedUsageDTO(u *service.UsageInfo, p adminaccess.Policy, a *service.Accou
+ 		safe := *w
+ 		if !stats {
+ 			safe.WindowStats = nil
++			safe.EstimatedQuota = nil
+ 		}
+ 		return &safe
+ 	}
+diff --git a/backend/internal/handler/admin/custom_admin_key_statistics_test.go b/backend/internal/handler/admin/custom_admin_key_statistics_test.go
+index b41811411e348f5b6e4512948bfd9f4202e8819b..db7af03aab96c775e917568544c09facfd959058 100644
+--- a/backend/internal/handler/admin/custom_admin_key_statistics_test.go
++++ b/backend/internal/handler/admin/custom_admin_key_statistics_test.go
+@@ -69,9 +69,10 @@ func TestScopedAdminOpenAIRejectsBeforeUpstream(t *testing.T) {
+ 
+ func TestScopedAdminUsageProjectionKeepsPlatformQuotaAndHidesCosts(t *testing.T) {
+ 	a := &service.Account{ID: 1, Platform: "openai", Type: "oauth", GroupIDs: []int64{1}}
+-	u := &service.UsageInfo{FiveHour: &service.UsageProgress{Utilization: 25, WindowStats: &service.WindowStats{Cost: 123}}, SevenDaySonnet: &service.UsageProgress{Utilization: 30}, GeminiProDaily: &service.UsageProgress{Utilization: 40}, AntigravityQuota: map[string]*service.AntigravityModelQuota{"model": {Utilization: 50}}, Error: "TOKEN_SECRET", ValidationURL: "URL_SECRET", ForbiddenReason: "IDENTITY_SECRET"}
++	u := &service.UsageInfo{FiveHour: &service.UsageProgress{Utilization: 25, WindowStats: &service.WindowStats{Cost: 123}, EstimatedQuota: &service.EstimatedQuota{SpentUSD: 123}}, SevenDaySonnet: &service.UsageProgress{Utilization: 30}, GeminiProDaily: &service.UsageProgress{Utilization: 40}, AntigravityQuota: map[string]*service.AntigravityModelQuota{"model": {Utilization: 50}}, Error: "TOKEN_SECRET", ValidationURL: "URL_SECRET", ForbiddenReason: "IDENTITY_SECRET"}
+ 	out := scopedUsageDTO(u, statisticsPolicy("accounts.usage.read"), a)
+ 	require.Nil(t, out["five_hour"].(*service.UsageProgress).WindowStats)
++	require.Nil(t, out["five_hour"].(*service.UsageProgress).EstimatedQuota)
+ 	require.NotNil(t, out["seven_day_sonnet"])
+ 	require.NotNil(t, out["gemini_pro_daily"])
+ 	require.NotNil(t, out["antigravity_quota"])
+diff --git a/backend/internal/service/account_usage_codex_api.go b/backend/internal/service/account_usage_codex_api.go
+index 39de2600f45eb407c43c04fc4f309f163842763f..9cddcfc7ca478cf14109fe1441597b7e865c34d9 100644
+--- a/backend/internal/service/account_usage_codex_api.go
++++ b/backend/internal/service/account_usage_codex_api.go
+@@ -31,19 +31,22 @@ func (s *AccountUsageService) getCodexAPIUsage(ctx context.Context, account *Acc
+ 		// A rejected login still reads as one to channel monitors.
+ 		usage.NeedsReauth = isCredentialErrorMessage(usage.Error)
+ 	}
+-	s.addCodexAPIWindowStats(ctx, account.ID, usage)
++	s.addCodexAPIWindowStats(ctx, account, usage)
+ 	return usage, nil
+ }
+ 
+ // addCodexAPIWindowStats fills the 5 hour and weekly windows with what
+ // usage_logs recorded for this account, starting where the quota's window of
+ // that length started, or that long ago if its reset time is not known. Used
+-// percentages and reset times stay in CodexAPIQuota.
+-func (s *AccountUsageService) addCodexAPIWindowStats(ctx context.Context, accountID int64, usage *UsageInfo) {
++// percentages and reset times stay in CodexAPIQuota. A window also gets the
++// quota in USD an outside job estimated for it, whether or not the quota could
++// be read.
++func (s *AccountUsageService) addCodexAPIWindowStats(ctx context.Context, account *Account, usage *UsageInfo) {
+ 	if s.usageLogRepo == nil {
+ 		return
+ 	}
+ 	limit, fetchedAt := codexAPIAccountLimit(usage.CodexAPIQuota)
++	estimated := codexAPIEstimatedQuotas(account)
+ 	now := time.Now()
+ 	for _, window := range []struct {
+ 		target   **UsageProgress
+@@ -66,12 +69,16 @@ func (s *AccountUsageService) addCodexAPIWindowStats(ctx context.Context, accoun
+ 				reset.ResetsAt = &at
+ 			}
+ 		}
+-		stats, err := s.usageLogRepo.GetAccountWindowStats(ctx, accountID, codexWindowStatsStart(&reset, window.duration, now))
++		stats, err := s.usageLogRepo.GetAccountWindowStats(ctx, account.ID, codexWindowStatsStart(&reset, window.duration, now))
+ 		if err != nil {
+-			log.Printf("Failed to get window stats for account %d: %v", accountID, err)
++			log.Printf("Failed to get window stats for account %d: %v", account.ID, err)
+ 			continue
+ 		}
+-		*window.target = &UsageProgress{UtilizationUnknown: true, WindowStats: windowStatsFromAccountStats(stats)}
++		*window.target = &UsageProgress{
++			UtilizationUnknown: true,
++			WindowStats:        windowStatsFromAccountStats(stats),
++			EstimatedQuota:     estimated[int64(window.duration/time.Second)],
++		}
+ 	}
+ }
+ 
+@@ -92,6 +99,20 @@ func codexAPIAccountLimit(quota *OpenAIQuotaUsage) (OpenAIRateLimit, int64) {
+ 	return OpenAIRateLimit{}, quota.FetchedAt
+ }
+ 
++// codexAPIEstimatedQuotas returns the account's estimated quota in USD, which an
++// outside job stores by window length in seconds.
++func codexAPIEstimatedQuotas(account *Account) map[int64]*EstimatedQuota {
++	data, err := json.Marshal(account.Extra["codex_api_quota_usd"])
++	if err != nil {
++		return nil
++	}
++	var quotas map[int64]*EstimatedQuota
++	if err := json.Unmarshal(data, &quotas); err != nil {
++		return nil
++	}
++	return quotas
++}
++
+ // codexAPIQuotaEstimate is the quota an outside job stored for an account whose
+ // gateway cannot read it (no Codex login), in the shape of the gateway's answer.
+ func codexAPIQuotaEstimate(account *Account) *OpenAIQuotaUsage {
+diff --git a/backend/internal/service/account_usage_codex_api_test.go b/backend/internal/service/account_usage_codex_api_test.go
+index 552915cefe90b3485f8695512dae6df33ab96c29..7caa8f58cdb157d79bc08975a8cfbe4d2cfc7c8a 100644
+--- a/backend/internal/service/account_usage_codex_api_test.go
++++ b/backend/internal/service/account_usage_codex_api_test.go
+@@ -216,6 +216,7 @@ func TestAccountUsageCodexAPIWindowStats(t *testing.T) {
+ 		upstream   map[string]any // nil: the gateway cannot read the quota
+ 		estimate   map[string]any
+ 		fiveStart  time.Time // zero: the last 5 hours
++		usd        map[string]any
+ 		wantFailed bool
+ 	}{
+ 		{
+@@ -227,6 +228,8 @@ func TestAccountUsageCodexAPIWindowStats(t *testing.T) {
+ 					"rate_limit": map[string]any{"primary_window": window(1, 18000, fiveReset.Add(time.Hour))}}},
+ 			},
+ 			fiveStart: fiveHourStart,
++			// Stored dollars are shown beside a quota the gateway could read.
++			usd: map[string]any{"604800": map[string]any{"spent_usd": 2.5, "budget_usd": 40, "start_unconfirmed": true}},
+ 		},
+ 		{
+ 			name: "weekly estimate only",
+@@ -250,6 +253,9 @@ func TestAccountUsageCodexAPIWindowStats(t *testing.T) {
+ 			if tc.estimate != nil {
+ 				account.Extra = map[string]any{"codex_api_quota_estimate": tc.estimate}
+ 			}
++			if tc.usd != nil {
++				account.Extra = map[string]any{"codex_api_quota_usd": tc.usd}
++			}
+ 			repo := &windowCostRepo{}
+ 			svc := ProvideAccountUsageService(codexAPIConnectionTestRepository{account: account}, repo, nil, nil, nil, nil, nil, nil, NewUsageCache(), nil, nil, gateway, nil)
+ 			started := time.Now()
+@@ -273,6 +279,12 @@ func TestAccountUsageCodexAPIWindowStats(t *testing.T) {
+ 			require.True(t, usage.FiveHour.UtilizationUnknown)
+ 			require.Equal(t, 1.0, usage.FiveHour.WindowStats.Cost)
+ 			require.Equal(t, 2.0, usage.SevenDay.WindowStats.Cost)
++			require.Nil(t, usage.FiveHour.EstimatedQuota)
++			if tc.usd != nil {
++				require.Equal(t, &EstimatedQuota{SpentUSD: 2.5, BudgetUSD: 40, StartUnconfirmed: true}, usage.SevenDay.EstimatedQuota)
++			} else {
++				require.Nil(t, usage.SevenDay.EstimatedQuota)
++			}
+ 		})
+ 	}
+ }
+diff --git a/backend/internal/service/account_usage_service.go b/backend/internal/service/account_usage_service.go
+index 80dd36b5f90a029f1173a749af6c06e92f4e6aff..4c1a44db4b2a6a3365d8d7232cdb76661f9b6732 100644
+--- a/backend/internal/service/account_usage_service.go
++++ b/backend/internal/service/account_usage_service.go
+@@ -185,6 +185,16 @@ type UsageProgress struct {
+ 	WindowStats        *WindowStats `json:"window_stats,omitempty"`        // 窗口期统计（从窗口开始到当前的使用量）
+ 	UsedRequests       int64        `json:"used_requests,omitempty"`
+ 	LimitRequests      int64        `json:"limit_requests,omitempty"`
++
++	EstimatedQuota *EstimatedQuota `json:"estimated_quota,omitempty"` // codex-api: quota of the window estimated by an outside job
++}
++
++// EstimatedQuota is a window's quota in USD as an outside job estimated it.
++// The unit is the job's own: it is not what any request was billed.
++type EstimatedQuota struct {
++	SpentUSD         float64 `json:"spent_usd"`
++	BudgetUSD        float64 `json:"budget_usd"`
++	StartUnconfirmed bool    `json:"start_unconfirmed,omitempty"` // the window's start is assumed, not known
+ }
+ 
+ // AntigravityQuotaGroup is a group of Antigravity models that share their quota windows.
+diff --git a/frontend/src/components/account/AccountUsageCell.vue b/frontend/src/components/account/AccountUsageCell.vue
+index 1e75cdb63e2522c92c354359a055af65f57196ea..0561221701ea4d27e80e8d1d7542fd3323b69cc1 100644
+--- a/frontend/src/components/account/AccountUsageCell.vue
++++ b/frontend/src/components/account/AccountUsageCell.vue
+@@ -137,18 +137,33 @@
+         <div v-if="usageInfo?.error" class="max-w-[200px] truncate text-xs text-red-500" :title="usageInfo.error">{{ usageInfo.error }}</div>
+         <div v-for="(group, index) in codexAPIQuotaGroups" :key="index" class="space-y-1">
+           <div v-if="group.name" class="max-w-[200px] truncate text-[10px] text-gray-500" :title="group.name">{{ group.name }}</div>
+-          <UsageProgressBar
+-            v-for="(window, windowIndex) in group.windows"
+-            :key="windowIndex"
+-            :label="window.label"
+-            label-width="auto"
+-            :utilization="window.used_percent"
+-            :utilization-unknown="window.rolling"
+-            :resets-at="window.resetsAt"
+-            :window-stats="window.windowStats"
+-            :title="window.title"
+-            :color="windowIndex === 0 ? 'indigo' : 'emerald'"
+-          />
++          <div v-for="(window, windowIndex) in group.windows" :key="windowIndex">
++            <UsageProgressBar
++              :label="window.label"
++              label-width="auto"
++              :utilization="window.used_percent"
++              :utilization-unknown="window.rolling"
++              :resets-at="window.resetsAt"
++              :window-stats="window.windowStats"
++              :title="window.title"
++              :color="windowIndex === 0 ? 'indigo' : 'emerald'"
++            />
++            <div
++              v-if="window.estimatedQuota"
++              data-test="estimated-quota"
++              class="text-[9px] text-gray-500 dark:text-gray-400"
++              :title="t(window.estimatedQuota.start_unconfirmed
++                ? 'admin.accounts.usageWindow.estimatedQuotaUnconfirmedTooltip'
++                : 'admin.accounts.usageWindow.estimatedQuotaTooltip')"
++            >
++              {{ t(window.estimatedQuota.start_unconfirmed
++                ? 'admin.accounts.usageWindow.estimatedQuotaUnconfirmed'
++                : 'admin.accounts.usageWindow.estimatedQuota', {
++                used: window.estimatedQuota.spent_usd.toFixed(2),
++                total: window.estimatedQuota.budget_usd
++              }) }}
++            </div>
++          </div>
+         </div>
+         <div v-if="!codexAPIQuotaGroups.length && !usageInfo?.error" class="text-xs text-gray-400">-</div>
+       </div>
+@@ -912,12 +927,13 @@ const isCodexAPI = computed(() => props.account.platform === 'openai' && props.a
+ // window_stats is what Sub2API recorded for this account. It goes on the bars of
+ // the account's own limit: the upstream's, or the stored estimate, which is an
+ // additional limit without a metered feature. A 5h or 7d window that limit
+-// lacks is shown as the last 5h or 7d, without a percentage.
++// lacks is shown as the last 5h or 7d, without a percentage. The estimated
++// quota in USD goes under the same bars, apart from the recorded costs.
+ const codexAPIQuotaGroups = computed(() => {
+   const quota = usageInfo.value?.codex_api_quota
+   const recorded = [
+-    { seconds: 18000, stats: usageInfo.value?.five_hour?.window_stats },
+-    { seconds: 604800, stats: usageInfo.value?.seven_day?.window_stats }
++    { seconds: 18000, stats: usageInfo.value?.five_hour?.window_stats, estimatedQuota: usageInfo.value?.five_hour?.estimated_quota },
++    { seconds: 604800, stats: usageInfo.value?.seven_day?.window_stats, estimatedQuota: usageInfo.value?.seven_day?.estimated_quota }
+   ]
+   const groups = [
+     { name: '', rateLimit: quota?.rate_limit, isAccount: true },
+@@ -933,6 +949,9 @@ const codexAPIQuotaGroups = computed(() => {
+       .filter(window => window != null)
+       .map(window => {
+         const resetsAt = codexAPIResetAt(window)
++        const own = group.isAccount
++          ? recorded.find(({ seconds }) => seconds === window.limit_window_seconds)
++          : undefined
+         return {
+           limit_window_seconds: window.limit_window_seconds,
+           used_percent: window.used_percent,
+@@ -940,9 +959,8 @@ const codexAPIQuotaGroups = computed(() => {
+           rolling: false,
+           resetsAt,
+           title: resetsAt ? new Date(resetsAt).toLocaleString() : undefined,
+-          windowStats: group.isAccount
+-            ? recorded.find(({ seconds }) => seconds === window.limit_window_seconds)?.stats
+-            : undefined
++          windowStats: own?.stats,
++          estimatedQuota: own?.estimatedQuota
+         }
+       })
+   }))
+@@ -951,7 +969,7 @@ const codexAPIQuotaGroups = computed(() => {
+   // A restricted admin gets the sums but no quota to place them against.
+   const rolling = (quota || usageInfo.value?.error ? recorded : [])
+     .filter(({ seconds, stats }) => stats && !account?.windows.some(window => window.limit_window_seconds === seconds))
+-    .map(({ seconds, stats }) => {
++    .map(({ seconds, stats, estimatedQuota }) => {
+       const window = codexAPIWindowLabel(seconds)
+       return {
+         limit_window_seconds: seconds,
+@@ -960,7 +978,8 @@ const codexAPIQuotaGroups = computed(() => {
+         rolling: true,
+         resetsAt: undefined,
+         title: t('admin.accounts.usageWindow.rollingWindowTooltip', { window }),
+-        windowStats: stats
++        windowStats: stats,
++        estimatedQuota
+       }
+     })
+   if (rolling.length > 0) {
+diff --git a/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts b/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
+index 9d1ce4c99584fcabea37cf3e676b8de2c07256e3..4761dda9102d656d2f80487fe3eabef5b75e0e19 100644
+--- a/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
++++ b/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
+@@ -465,6 +465,15 @@ describe('AccountUsageCell', () => {
+     expect(unread.found.map(bar => [bar.utilizationUnknown, bar.windowStats?.requests])).toEqual([[true, 5], [true, 7]])
+     expect(unread.text).toContain('HTTP 401')
+ 
++    // Estimated quota dollars go under the account's bars only.
++    const usd = { ...recorded.seven_day, estimated_quota: { spent_usd: 2.5, budget_usd: 40 } }
++    const dollars = await bars(9114, { seven_day: usd, codex_api_quota: {
++      fetched_at: 1793966400,
++      rate_limit: { primary_window: window(18000), secondary_window: window(604800) },
++      additional_rate_limits: [{ limit_name: 'Spark', metered_feature: 'spark', rate_limit: { primary_window: window(604800) } }]
++    } })
++    expect(dollars.text.split('admin.accounts.usageWindow.estimatedQuota')).toHaveLength(2)
++
+     // Sums without a quota or an error come from a restricted view of one.
+     expect((await bars(9113, {})).found).toHaveLength(0)
+   })
+diff --git a/frontend/src/i18n/locales/en/admin/accounts.ts b/frontend/src/i18n/locales/en/admin/accounts.ts
+index 6b1f0bebd06847a7673d236a8e496101e39bd2bd..a80170459d4f2aaab2837b00f1a005fd602b7784 100644
+--- a/frontend/src/i18n/locales/en/admin/accounts.ts
++++ b/frontend/src/i18n/locales/en/admin/accounts.ts
+@@ -1830,6 +1830,10 @@ export default {
+         passiveSampled: 'Passive',
+         rollingWindow: 'last {window}',
+         rollingWindowTooltip: 'No {window} quota reading: usage of the last {window}',
++        estimatedQuota: 'Est. quota ${used} / ${total}',
++        estimatedQuotaUnconfirmed: 'Est. quota ${used} / ${total} (start unconfirmed)',
++        estimatedQuotaTooltip: 'Quota estimated from usage, in quota dollars, not billed amounts',
++        estimatedQuotaUnconfirmedTooltip: 'Quota estimated from usage, in quota dollars, not billed amounts; the window\'s start is assumed',
+         activeQuery: 'Query',
+         quotaRefreshFailedCached: 'Refresh failed. Showing a previous observation; remaining quota is unconfirmed.',
+         quotaRefreshFailedUnknown: 'Refresh failed. Current quota is unknown.',
+diff --git a/frontend/src/i18n/locales/zh/admin/accounts.ts b/frontend/src/i18n/locales/zh/admin/accounts.ts
+index 9cc6b8a75c64266f6cf9273f8b359cd56edd8420..c581481bc4c3902f78d766d9e23d93cc546c8f5f 100644
+--- a/frontend/src/i18n/locales/zh/admin/accounts.ts
++++ b/frontend/src/i18n/locales/zh/admin/accounts.ts
+@@ -577,6 +577,10 @@ export default {
+         passiveSampled: '被动采样',
+         rollingWindow: '近 {window}',
+         rollingWindowTooltip: '没有 {window} 的额度读数：这里是最近 {window} 的用量',
++        estimatedQuota: '估算额度 ${used} / ${total}',
++        estimatedQuotaUnconfirmed: '估算额度 ${used} / ${total}（起点未确认）',
++        estimatedQuotaTooltip: '按用量估算的额度，单位是额度估算的美元，和扣费金额无关',
++        estimatedQuotaUnconfirmedTooltip: '按用量估算的额度，单位是额度估算的美元，和扣费金额无关；窗口起点是推算的',
+         activeQuery: '查询',
+         quotaRefreshFailedCached: '刷新失败，当前显示历史额度，不能确认剩余额度。',
+         quotaRefreshFailedUnknown: '刷新失败，当前额度未知。',
+diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
+index e9e8862a6bc1001c8dc2d8626247268ff4454fb9..26224fe9c08114c8dc84232422395d5b34b757fa 100644
+--- a/frontend/src/types/index.ts
++++ b/frontend/src/types/index.ts
+@@ -1456,7 +1456,14 @@ export interface WindowStats {
+   upstream_errors?: number | null // Today stats only; absent when ops monitoring is disabled
+ }
+ 
++export interface EstimatedQuota {
++  spent_usd: number
++  budget_usd: number
++  start_unconfirmed?: boolean
++}
++
+ export interface UsageProgress {
++  estimated_quota?: EstimatedQuota // codex-api: window quota in USD estimated by an outside job
+   utilization: number // Percentage (0-100+, 100 = 100%)
+   utilization_unknown?: boolean
+   resets_at: string | null
