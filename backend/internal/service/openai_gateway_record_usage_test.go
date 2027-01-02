@@ -3474,3 +3474,31 @@ func TestOpenAIGatewayServiceRecordUsage_APIKeyCodexRelayOptInPreservesFreeOpenA
 		require.InDelta(t, flexCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-10)
 	})
 }
+
+func TestOpenAIGatewayServiceRecordUsage_ReasoningTokensAreStoredNotBilledAgain(t *testing.T) {
+	record := func(reasoning *int) *UsageLog {
+		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+		svc := newOpenAIRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+		require.NoError(t, svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{
+				RequestID: "resp_reasoning",
+				Usage:     OpenAIUsage{InputTokens: 100, OutputTokens: 50, ReasoningTokens: reasoning},
+				Model:     "gpt-5.1",
+				Duration:  time.Second,
+			},
+			APIKey:  &APIKey{ID: 1000, Group: &Group{RateMultiplier: 1}},
+			User:    &User{ID: 2000},
+			Account: &Account{ID: 3000, Type: AccountTypeAPIKey},
+		}))
+		require.NotNil(t, usageRepo.lastLog)
+		return usageRepo.lastLog
+	}
+
+	reasoning := 40
+	with, without := record(&reasoning), record(nil)
+	require.Equal(t, &reasoning, with.ReasoningTokens)
+	require.Nil(t, without.ReasoningTokens)
+	require.Equal(t, 50, with.OutputTokens)
+	require.Positive(t, with.TotalCost)
+	require.Equal(t, without.TotalCost, with.TotalCost)
+}

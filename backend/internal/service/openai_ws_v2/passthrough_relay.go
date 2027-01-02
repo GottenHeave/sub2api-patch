@@ -36,6 +36,7 @@ type Usage struct {
 	InputTokens              int
 	ImageInputTokens         int
 	OutputTokens             int
+	ReasoningTokens          *int // nil when the upstream does not say
 	CacheCreationInputTokens int
 	CacheReadInputTokens     int
 	ImageOutputTokens        int
@@ -1195,9 +1196,17 @@ func parseUsageAndAccumulate(
 		[]string{"output_tokens_details.text_tokens", "output_token_details.text_tokens", "completion_tokens_details.text_tokens"},
 		[]string{"output_tokens_details.audio_tokens", "output_token_details.audio_tokens", "completion_tokens_details.audio_tokens"},
 	)
-	reasoningTokens := usageResult.Get("output_tokens_details.reasoning_tokens").Int()
+	reasoningResult := usageResult.Get("output_tokens_details.reasoning_tokens")
+	reasoningTokens := reasoningResult.Int()
 	if reasoningTokens == 0 {
-		reasoningTokens = usageResult.Get("completion_tokens_details.reasoning_tokens").Int()
+		if completion := usageResult.Get("completion_tokens_details.reasoning_tokens"); completion.Exists() {
+			reasoningResult, reasoningTokens = completion, completion.Int()
+		}
+	}
+	var reportedReasoning *int
+	if reasoningResult.Type == gjson.Number && reasoningTokens >= 0 {
+		value := int(reasoningTokens)
+		reportedReasoning = &value
 	}
 	if reasoningTokens > 0 {
 		outputTokens = int(xai.IncludeIndependentReasoningTokens(
@@ -1208,6 +1217,7 @@ func parseUsageAndAccumulate(
 		InputTokens:              inputTokens,
 		ImageInputTokens:         int(imageInputTokens),
 		OutputTokens:             outputTokens,
+		ReasoningTokens:          reportedReasoning,
 		CacheCreationInputTokens: openAICacheCreationTokensFromUsage(usageResult),
 		CacheReadInputTokens:     cachedTokens,
 		ImageOutputTokens:        int(imageTokens),
@@ -1284,6 +1294,19 @@ func relayUsageHasTokens(usage Usage) bool {
 		usage.ImageInputTokens > 0 || usage.ImageOutputTokens > 0
 }
 
+// AddReasoningTokens sums reasoning tokens across turns. The sum is nil only
+// when no turn reported any.
+func AddReasoningTokens(total, turn *int) *int {
+	if turn == nil {
+		return total
+	}
+	sum := *turn
+	if total != nil {
+		sum += *total
+	}
+	return &sum
+}
+
 func mergeRelayUsageNonZero(dst *Usage, src Usage) {
 	if dst == nil {
 		return
@@ -1293,6 +1316,9 @@ func mergeRelayUsageNonZero(dst *Usage, src Usage) {
 	}
 	if src.OutputTokens > 0 {
 		dst.OutputTokens = src.OutputTokens
+	}
+	if src.ReasoningTokens != nil {
+		dst.ReasoningTokens = src.ReasoningTokens
 	}
 	if src.CacheCreationInputTokens > 0 {
 		dst.CacheCreationInputTokens = src.CacheCreationInputTokens
@@ -1316,6 +1342,7 @@ func finalizeRelayTurnUsage(state *relayState) Usage {
 	state.usage.InputTokens += turnUsage.InputTokens
 	state.usage.ImageInputTokens += turnUsage.ImageInputTokens
 	state.usage.OutputTokens += turnUsage.OutputTokens
+	state.usage.ReasoningTokens = AddReasoningTokens(state.usage.ReasoningTokens, turnUsage.ReasoningTokens)
 	state.usage.CacheCreationInputTokens += turnUsage.CacheCreationInputTokens
 	state.usage.CacheReadInputTokens += turnUsage.CacheReadInputTokens
 	state.usage.ImageOutputTokens += turnUsage.ImageOutputTokens
