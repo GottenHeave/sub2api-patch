@@ -216,6 +216,7 @@ func TestAccountUsageCodexAPIWindowStats(t *testing.T) {
 		upstream   map[string]any // nil: the gateway cannot read the quota
 		estimate   map[string]any
 		fiveStart  time.Time // zero: the last 5 hours
+		usd        map[string]any
 		wantFailed bool
 	}{
 		{
@@ -227,6 +228,8 @@ func TestAccountUsageCodexAPIWindowStats(t *testing.T) {
 					"rate_limit": map[string]any{"primary_window": window(1, 18000, fiveReset.Add(time.Hour))}}},
 			},
 			fiveStart: fiveHourStart,
+			// Stored dollars are shown beside a quota the gateway could read.
+			usd: map[string]any{"604800": map[string]any{"spent_usd": 2.5, "budget_usd": 40, "start_unconfirmed": true}},
 		},
 		{
 			name: "weekly estimate only",
@@ -249,6 +252,9 @@ func TestAccountUsageCodexAPIWindowStats(t *testing.T) {
 			account.Type = AccountTypeCodexAPI
 			if tc.estimate != nil {
 				account.Extra = map[string]any{"codex_api_quota_estimate": tc.estimate}
+			}
+			if tc.usd != nil {
+				account.Extra = map[string]any{"codex_api_quota_usd": tc.usd}
 			}
 			repo := &windowCostRepo{}
 			svc := ProvideAccountUsageService(codexAPIConnectionTestRepository{account: account}, repo, nil, nil, nil, nil, nil, nil, NewUsageCache(), nil, nil, gateway, nil)
@@ -273,6 +279,12 @@ func TestAccountUsageCodexAPIWindowStats(t *testing.T) {
 			require.True(t, usage.FiveHour.UtilizationUnknown)
 			require.Equal(t, 1.0, usage.FiveHour.WindowStats.Cost)
 			require.Equal(t, 2.0, usage.SevenDay.WindowStats.Cost)
+			require.Nil(t, usage.FiveHour.EstimatedQuota)
+			if tc.usd != nil {
+				require.Equal(t, &EstimatedQuota{SpentUSD: 2.5, BudgetUSD: 40, StartUnconfirmed: true}, usage.SevenDay.EstimatedQuota)
+			} else {
+				require.Nil(t, usage.SevenDay.EstimatedQuota)
+			}
 		})
 	}
 }

@@ -185,6 +185,16 @@ type UsageProgress struct {
 	WindowStats        *WindowStats `json:"window_stats,omitempty"`        // 窗口期统计（从窗口开始到当前的使用量）
 	UsedRequests       int64        `json:"used_requests,omitempty"`
 	LimitRequests      int64        `json:"limit_requests,omitempty"`
+
+	EstimatedQuota *EstimatedQuota `json:"estimated_quota,omitempty"` // codex-api: quota of the window estimated by an outside job
+}
+
+// EstimatedQuota is a window's quota in USD as an outside job estimated it.
+// The unit is the job's own: it is not what any request was billed.
+type EstimatedQuota struct {
+	SpentUSD         float64 `json:"spent_usd"`
+	BudgetUSD        float64 `json:"budget_usd"`
+	StartUnconfirmed bool    `json:"start_unconfirmed,omitempty"` // the window's start is assumed, not known
 }
 
 // AntigravityQuotaGroup is a group of Antigravity models that share their quota windows.

@@ -137,18 +137,33 @@
         <div v-if="usageInfo?.error" class="max-w-[200px] truncate text-xs text-red-500" :title="usageInfo.error">{{ usageInfo.error }}</div>
         <div v-for="(group, index) in codexAPIQuotaGroups" :key="index" class="space-y-1">
           <div v-if="group.name" class="max-w-[200px] truncate text-[10px] text-gray-500" :title="group.name">{{ group.name }}</div>
-          <UsageProgressBar
-            v-for="(window, windowIndex) in group.windows"
-            :key="windowIndex"
-            :label="window.label"
-            label-width="auto"
-            :utilization="window.used_percent"
-            :utilization-unknown="window.rolling"
-            :resets-at="window.resetsAt"
-            :window-stats="window.windowStats"
-            :title="window.title"
-            :color="windowIndex === 0 ? 'indigo' : 'emerald'"
-          />
+          <div v-for="(window, windowIndex) in group.windows" :key="windowIndex">
+            <UsageProgressBar
+              :label="window.label"
+              label-width="auto"
+              :utilization="window.used_percent"
+              :utilization-unknown="window.rolling"
+              :resets-at="window.resetsAt"
+              :window-stats="window.windowStats"
+              :title="window.title"
+              :color="windowIndex === 0 ? 'indigo' : 'emerald'"
+            />
+            <div
+              v-if="window.estimatedQuota"
+              data-test="estimated-quota"
+              class="text-[9px] text-gray-500 dark:text-gray-400"
+              :title="t(window.estimatedQuota.start_unconfirmed
+                ? 'admin.accounts.usageWindow.estimatedQuotaUnconfirmedTooltip'
+                : 'admin.accounts.usageWindow.estimatedQuotaTooltip')"
+            >
+              {{ t(window.estimatedQuota.start_unconfirmed
+                ? 'admin.accounts.usageWindow.estimatedQuotaUnconfirmed'
+                : 'admin.accounts.usageWindow.estimatedQuota', {
+                used: window.estimatedQuota.spent_usd.toFixed(2),
+                total: window.estimatedQuota.budget_usd
+              }) }}
+            </div>
+          </div>
         </div>
         <div v-if="!codexAPIQuotaGroups.length && !usageInfo?.error" class="text-xs text-gray-400">-</div>
       </div>
@@ -912,12 +927,13 @@ const isCodexAPI = computed(() => props.account.platform === 'openai' && props.a
 // window_stats is what Sub2API recorded for this account. It goes on the bars of
 // the account's own limit: the upstream's, or the stored estimate, which is an
 // additional limit without a metered feature. A 5h or 7d window that limit
-// lacks is shown as the last 5h or 7d, without a percentage.
+// lacks is shown as the last 5h or 7d, without a percentage. The estimated
+// quota in USD goes under the same bars, apart from the recorded costs.
 const codexAPIQuotaGroups = computed(() => {
   const quota = usageInfo.value?.codex_api_quota
   const recorded = [
-    { seconds: 18000, stats: usageInfo.value?.five_hour?.window_stats },
-    { seconds: 604800, stats: usageInfo.value?.seven_day?.window_stats }
+    { seconds: 18000, stats: usageInfo.value?.five_hour?.window_stats, estimatedQuota: usageInfo.value?.five_hour?.estimated_quota },
+    { seconds: 604800, stats: usageInfo.value?.seven_day?.window_stats, estimatedQuota: usageInfo.value?.seven_day?.estimated_quota }
   ]
   const groups = [
     { name: '', rateLimit: quota?.rate_limit, isAccount: true },
@@ -933,6 +949,9 @@ const codexAPIQuotaGroups = computed(() => {
       .filter(window => window != null)
       .map(window => {
         const resetsAt = codexAPIResetAt(window)
+        const own = group.isAccount
+          ? recorded.find(({ seconds }) => seconds === window.limit_window_seconds)
+          : undefined
         return {
           limit_window_seconds: window.limit_window_seconds,
           used_percent: window.used_percent,
@@ -940,9 +959,8 @@ const codexAPIQuotaGroups = computed(() => {
           rolling: false,
           resetsAt,
           title: resetsAt ? new Date(resetsAt).toLocaleString() : undefined,
-          windowStats: group.isAccount
-            ? recorded.find(({ seconds }) => seconds === window.limit_window_seconds)?.stats
-            : undefined
+          windowStats: own?.stats,
+          estimatedQuota: own?.estimatedQuota
         }
       })
   }))
@@ -951,7 +969,7 @@ const codexAPIQuotaGroups = computed(() => {
   // A restricted admin gets the sums but no quota to place them against.
   const rolling = (quota || usageInfo.value?.error ? recorded : [])
     .filter(({ seconds, stats }) => stats && !account?.windows.some(window => window.limit_window_seconds === seconds))
-    .map(({ seconds, stats }) => {
+    .map(({ seconds, stats, estimatedQuota }) => {
       const window = codexAPIWindowLabel(seconds)
       return {
         limit_window_seconds: seconds,
@@ -960,7 +978,8 @@ const codexAPIQuotaGroups = computed(() => {
         rolling: true,
         resetsAt: undefined,
         title: t('admin.accounts.usageWindow.rollingWindowTooltip', { window }),
-        windowStats: stats
+        windowStats: stats,
+        estimatedQuota
       }
     })
   if (rolling.length > 0) {

@@ -465,6 +465,15 @@ describe('AccountUsageCell', () => {
     expect(unread.found.map(bar => [bar.utilizationUnknown, bar.windowStats?.requests])).toEqual([[true, 5], [true, 7]])
     expect(unread.text).toContain('HTTP 401')
 
+    // Estimated quota dollars go under the account's bars only.
+    const usd = { ...recorded.seven_day, estimated_quota: { spent_usd: 2.5, budget_usd: 40 } }
+    const dollars = await bars(9114, { seven_day: usd, codex_api_quota: {
+      fetched_at: 1793966400,
+      rate_limit: { primary_window: window(18000), secondary_window: window(604800) },
+      additional_rate_limits: [{ limit_name: 'Spark', metered_feature: 'spark', rate_limit: { primary_window: window(604800) } }]
+    } })
+    expect(dollars.text.split('admin.accounts.usageWindow.estimatedQuota')).toHaveLength(2)
+
     // Sums without a quota or an error come from a restricted view of one.
     expect((await bars(9113, {})).found).toHaveLength(0)
   })

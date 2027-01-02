@@ -1456,7 +1456,14 @@ export interface WindowStats {
   upstream_errors?: number | null // Today stats only; absent when ops monitoring is disabled
 }
 
+export interface EstimatedQuota {
+  spent_usd: number
+  budget_usd: number
+  start_unconfirmed?: boolean
+}
+
 export interface UsageProgress {
+  estimated_quota?: EstimatedQuota // codex-api: window quota in USD estimated by an outside job
   utilization: number // Percentage (0-100+, 100 = 100%)
   utilization_unknown?: boolean
   resets_at: string | null

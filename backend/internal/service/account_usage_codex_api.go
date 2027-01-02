@@ -31,19 +31,22 @@ func (s *AccountUsageService) getCodexAPIUsage(ctx context.Context, account *Acc
 		// A rejected login still reads as one to channel monitors.
 		usage.NeedsReauth = isCredentialErrorMessage(usage.Error)
 	}
-	s.addCodexAPIWindowStats(ctx, account.ID, usage)
+	s.addCodexAPIWindowStats(ctx, account, usage)
 	return usage, nil
 }
 
 // addCodexAPIWindowStats fills the 5 hour and weekly windows with what
 // usage_logs recorded for this account, starting where the quota's window of
 // that length started, or that long ago if its reset time is not known. Used
-// percentages and reset times stay in CodexAPIQuota.
-func (s *AccountUsageService) addCodexAPIWindowStats(ctx context.Context, accountID int64, usage *UsageInfo) {
+// percentages and reset times stay in CodexAPIQuota. A window also gets the
+// quota in USD an outside job estimated for it, whether or not the quota could
+// be read.
+func (s *AccountUsageService) addCodexAPIWindowStats(ctx context.Context, account *Account, usage *UsageInfo) {
 	if s.usageLogRepo == nil {
 		return
 	}
 	limit, fetchedAt := codexAPIAccountLimit(usage.CodexAPIQuota)
+	estimated := codexAPIEstimatedQuotas(account)
 	now := time.Now()
 	for _, window := range []struct {
 		target   **UsageProgress
@@ -66,12 +69,16 @@ func (s *AccountUsageService) addCodexAPIWindowStats(ctx context.Context, accoun
 				reset.ResetsAt = &at
 			}
 		}
-		stats, err := s.usageLogRepo.GetAccountWindowStats(ctx, accountID, codexWindowStatsStart(&reset, window.duration, now))
+		stats, err := s.usageLogRepo.GetAccountWindowStats(ctx, account.ID, codexWindowStatsStart(&reset, window.duration, now))
 		if err != nil {
-			log.Printf("Failed to get window stats for account %d: %v", accountID, err)
+			log.Printf("Failed to get window stats for account %d: %v", account.ID, err)
 			continue
 		}
-		*window.target = &UsageProgress{UtilizationUnknown: true, WindowStats: windowStatsFromAccountStats(stats)}
+		*window.target = &UsageProgress{
+			UtilizationUnknown: true,
+			WindowStats:        windowStatsFromAccountStats(stats),
+			EstimatedQuota:     estimated[int64(window.duration/time.Second)],
+		}
 	}
 }
 
@@ -90,6 +97,20 @@ func codexAPIAccountLimit(quota *OpenAIQuotaUsage) (OpenAIRateLimit, int64) {
 		}
 	}
 	return OpenAIRateLimit{}, quota.FetchedAt
+}
+
+// codexAPIEstimatedQuotas returns the account's estimated quota in USD, which an
+// outside job stores by window length in seconds.
+func codexAPIEstimatedQuotas(account *Account) map[int64]*EstimatedQuota {
+	data, err := json.Marshal(account.Extra["codex_api_quota_usd"])
+	if err != nil {
+		return nil
+	}
+	var quotas map[int64]*EstimatedQuota
+	if err := json.Unmarshal(data, &quotas); err != nil {
+		return nil
+	}
+	return quotas
 }
 
 // codexAPIQuotaEstimate is the quota an outside job stored for an account whose

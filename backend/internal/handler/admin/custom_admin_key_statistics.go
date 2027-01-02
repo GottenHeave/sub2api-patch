@@ -173,6 +173,7 @@ func scopedUsageDTO(u *service.UsageInfo, p adminaccess.Policy, a *service.Accou
 		safe := *w
 		if !stats {
 			safe.WindowStats = nil
+			safe.EstimatedQuota = nil
 		}
 		return &safe
 	}
