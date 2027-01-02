@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"time"
 
@@ -15,16 +16,80 @@ import (
 func (s *AccountUsageService) getCodexAPIUsage(ctx context.Context, account *Account) (*UsageInfo, error) {
 	payload, err := s.openaiGatewayService.codexAPIUsage(ctx, account)
 	if err != nil {
-		if payload = codexAPIQuotaEstimate(account); payload == nil {
-			return nil, err
+		payload = codexAPIQuotaEstimate(account)
+	}
+	usage := &UsageInfo{}
+	if payload != nil {
+		fetchedAt := time.Unix(payload.FetchedAt, 0)
+		payload.Credits = nil
+		usage.UpdatedAt = &fetchedAt
+		usage.CodexAPIQuota = payload
+	} else if s.usageLogRepo == nil {
+		return nil, err
+	} else {
+		usage.Error = batchUsageErrorMessage(err)
+		// A rejected login still reads as one to channel monitors.
+		usage.NeedsReauth = isCredentialErrorMessage(usage.Error)
+	}
+	s.addCodexAPIWindowStats(ctx, account.ID, usage)
+	return usage, nil
+}
+
+// addCodexAPIWindowStats fills the 5 hour and weekly windows with what
+// usage_logs recorded for this account, starting where the quota's window of
+// that length started, or that long ago if its reset time is not known. Used
+// percentages and reset times stay in CodexAPIQuota.
+func (s *AccountUsageService) addCodexAPIWindowStats(ctx context.Context, accountID int64, usage *UsageInfo) {
+	if s.usageLogRepo == nil {
+		return
+	}
+	limit, fetchedAt := codexAPIAccountLimit(usage.CodexAPIQuota)
+	now := time.Now()
+	for _, window := range []struct {
+		target   **UsageProgress
+		duration time.Duration
+	}{
+		{&usage.FiveHour, 5 * time.Hour},
+		{&usage.SevenDay, 7 * 24 * time.Hour},
+	} {
+		var reset UsageProgress
+		for _, quota := range []*OpenAIRateLimitWindow{limit.PrimaryWindow, limit.SecondaryWindow} {
+			if quota == nil || time.Duration(quota.LimitWindowSeconds)*time.Second != window.duration {
+				continue
+			}
+			resetAt := quota.ResetAt
+			if resetAt <= 0 && quota.ResetAfterSeconds > 0 {
+				resetAt = fetchedAt + quota.ResetAfterSeconds
+			}
+			if resetAt > 0 {
+				at := time.Unix(resetAt, 0)
+				reset.ResetsAt = &at
+			}
+		}
+		stats, err := s.usageLogRepo.GetAccountWindowStats(ctx, accountID, codexWindowStatsStart(&reset, window.duration, now))
+		if err != nil {
+			log.Printf("Failed to get window stats for account %d: %v", accountID, err)
+			continue
+		}
+		*window.target = &UsageProgress{UtilizationUnknown: true, WindowStats: windowStatsFromAccountStats(stats)}
+	}
+}
+
+// codexAPIAccountLimit returns the account's own rate limit: the upstream's, or
+// the stored estimate, which is an additional limit without a metered feature.
+func codexAPIAccountLimit(quota *OpenAIQuotaUsage) (OpenAIRateLimit, int64) {
+	if quota == nil {
+		return OpenAIRateLimit{}, 0
+	}
+	if quota.RateLimit != nil {
+		return *quota.RateLimit, quota.FetchedAt
+	}
+	for _, additional := range quota.AdditionalRateLimits {
+		if additional.MeteredFeature == "" && additional.RateLimit != nil {
+			return *additional.RateLimit, quota.FetchedAt
 		}
 	}
-	now := time.Unix(payload.FetchedAt, 0)
-	payload.Credits = nil
-	return &UsageInfo{
-		UpdatedAt:     &now,
-		CodexAPIQuota: payload,
-	}, nil
+	return OpenAIRateLimit{}, quota.FetchedAt
 }
 
 // codexAPIQuotaEstimate is the quota an outside job stored for an account whose

@@ -1828,6 +1828,8 @@ export default {
         grokLastProbe: 'Probe {time}',
         grokLastHeadersSeen: 'Headers {time}',
         passiveSampled: 'Passive',
+        rollingWindow: 'last {window}',
+        rollingWindowTooltip: 'No {window} quota reading: usage of the last {window}',
         activeQuery: 'Query',
         quotaRefreshFailedCached: 'Refresh failed. Showing a previous observation; remaining quota is unconfirmed.',
         quotaRefreshFailedUnknown: 'Refresh failed. Current quota is unknown.',

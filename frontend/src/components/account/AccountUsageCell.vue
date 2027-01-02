@@ -133,22 +133,25 @@
       />
       <div v-if="loading" class="h-3 w-24 animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
       <div v-else-if="error" class="max-w-[200px] truncate text-xs text-red-500" :title="error">{{ error }}</div>
-      <div v-else-if="codexAPIQuotaGroups.length" class="space-y-1">
+      <div v-else class="space-y-1">
+        <div v-if="usageInfo?.error" class="max-w-[200px] truncate text-xs text-red-500" :title="usageInfo.error">{{ usageInfo.error }}</div>
         <div v-for="(group, index) in codexAPIQuotaGroups" :key="index" class="space-y-1">
           <div v-if="group.name" class="max-w-[200px] truncate text-[10px] text-gray-500" :title="group.name">{{ group.name }}</div>
           <UsageProgressBar
             v-for="(window, windowIndex) in group.windows"
             :key="windowIndex"
-            :label="codexAPIWindowLabel(window.limit_window_seconds)"
+            :label="window.label"
             label-width="auto"
             :utilization="window.used_percent"
+            :utilization-unknown="window.rolling"
             :resets-at="window.resetsAt"
-            :title="window.resetTitle"
+            :window-stats="window.windowStats"
+            :title="window.title"
             :color="windowIndex === 0 ? 'indigo' : 'emerald'"
           />
         </div>
+        <div v-if="!codexAPIQuotaGroups.length && !usageInfo?.error" class="text-xs text-gray-400">-</div>
       </div>
-      <div v-else class="text-xs text-gray-400">-</div>
     </template>
 
     <!-- OpenAI OAuth accounts: single source from /usage API -->
@@ -906,23 +909,67 @@ const isGeminiVertex = computed(() => {
 
 const isCodexAPI = computed(() => props.account.platform === 'openai' && props.account.type === 'codex-api')
 
+// window_stats is what Sub2API recorded for this account. It goes on the bars of
+// the account's own limit: the upstream's, or the stored estimate, which is an
+// additional limit without a metered feature. A 5h or 7d window that limit
+// lacks is shown as the last 5h or 7d, without a percentage.
 const codexAPIQuotaGroups = computed(() => {
   const quota = usageInfo.value?.codex_api_quota
-  return [
-    { name: '', rateLimit: quota?.rate_limit },
+  const recorded = [
+    { seconds: 18000, stats: usageInfo.value?.five_hour?.window_stats },
+    { seconds: 604800, stats: usageInfo.value?.seven_day?.window_stats }
+  ]
+  const groups = [
+    { name: '', rateLimit: quota?.rate_limit, isAccount: true },
     ...(quota?.additional_rate_limits ?? []).map(limit => ({
       name: limit.limit_name || limit.metered_feature,
-      rateLimit: limit.rate_limit
+      rateLimit: limit.rate_limit,
+      isAccount: !quota?.rate_limit && !limit.metered_feature
     }))
   ].map(group => ({
     name: group.name,
+    isAccount: group.isAccount,
     windows: [group.rateLimit?.primary_window, group.rateLimit?.secondary_window]
       .filter(window => window != null)
       .map(window => {
         const resetsAt = codexAPIResetAt(window)
-        return { ...window, resetsAt, resetTitle: resetsAt ? new Date(resetsAt).toLocaleString() : undefined }
+        return {
+          limit_window_seconds: window.limit_window_seconds,
+          used_percent: window.used_percent,
+          label: codexAPIWindowLabel(window.limit_window_seconds),
+          rolling: false,
+          resetsAt,
+          title: resetsAt ? new Date(resetsAt).toLocaleString() : undefined,
+          windowStats: group.isAccount
+            ? recorded.find(({ seconds }) => seconds === window.limit_window_seconds)?.stats
+            : undefined
+        }
       })
-  })).filter(group => group.windows.length > 0)
+  }))
+
+  let account = groups.find(group => group.isAccount && group.windows.length > 0)
+  // A restricted admin gets the sums but no quota to place them against.
+  const rolling = (quota || usageInfo.value?.error ? recorded : [])
+    .filter(({ seconds, stats }) => stats && !account?.windows.some(window => window.limit_window_seconds === seconds))
+    .map(({ seconds, stats }) => {
+      const window = codexAPIWindowLabel(seconds)
+      return {
+        limit_window_seconds: seconds,
+        used_percent: 0,
+        label: t('admin.accounts.usageWindow.rollingWindow', { window }),
+        rolling: true,
+        resetsAt: undefined,
+        title: t('admin.accounts.usageWindow.rollingWindowTooltip', { window }),
+        windowStats: stats
+      }
+    })
+  if (rolling.length > 0) {
+    if (!account) {
+      account = groups[0]
+    }
+    account.windows = [...account.windows, ...rolling].sort((a, b) => a.limit_window_seconds - b.limit_window_seconds)
+  }
+  return groups.filter(group => group.windows.length > 0)
 })
 
 const codexAPIWindowLabel = (seconds: number): string => {

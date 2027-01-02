@@ -203,3 +203,76 @@ func TestAccountUsageCodexAPIShowsStoredEstimate(t *testing.T) {
 	require.Equal(t, int64(1793966400), usage.CodexAPIQuota.FetchedAt)
 	require.Equal(t, float64(19), usage.CodexAPIQuota.AdditionalRateLimits[0].RateLimit.PrimaryWindow.UsedPercent)
 }
+
+func TestAccountUsageCodexAPIWindowStats(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	fiveReset, weeklyReset := now.Add(time.Hour), now.Add(48*time.Hour)
+	fiveHourStart, weeklyStart := fiveReset.Add(-5*time.Hour), weeklyReset.Add(-7*24*time.Hour)
+	window := func(percent, seconds int, reset time.Time) map[string]any {
+		return map[string]any{"used_percent": percent, "limit_window_seconds": seconds, "reset_at": reset.Unix()}
+	}
+	for _, tc := range []struct {
+		name       string
+		upstream   map[string]any // nil: the gateway cannot read the quota
+		estimate   map[string]any
+		fiveStart  time.Time // zero: the last 5 hours
+		wantFailed bool
+	}{
+		{
+			name: "upstream windows",
+			upstream: map[string]any{
+				"rate_limit": map[string]any{"primary_window": window(23, 18000, fiveReset), "secondary_window": window(40, 604800, weeklyReset)},
+				// Another meter's windows do not move the account's.
+				"additional_rate_limits": []any{map[string]any{"limit_name": "Spark", "metered_feature": "spark",
+					"rate_limit": map[string]any{"primary_window": window(1, 18000, fiveReset.Add(time.Hour))}}},
+			},
+			fiveStart: fiveHourStart,
+		},
+		{
+			name: "weekly estimate only",
+			estimate: map[string]any{"fetched_at": now.Unix(), "additional_rate_limits": []any{map[string]any{
+				"limit_name": "estimate", "rate_limit": map[string]any{"primary_window": window(10, 604800, weeklyReset)},
+			}}},
+		},
+		{name: "no quota at all", wantFailed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gateway := newCodexModelsAPIKeyTestService(&codexModelsHTTPUpstreamStub{do: func(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+				body, err := json.Marshal(tc.upstream)
+				resp := ordinaryModelsUpstreamResponse(string(body))
+				if tc.upstream == nil {
+					resp.StatusCode = http.StatusUnauthorized
+				}
+				return resp, err
+			}})
+			account := newCodexModelsAPIKeyTestAccount("https://gateway.example")
+			account.Type = AccountTypeCodexAPI
+			if tc.estimate != nil {
+				account.Extra = map[string]any{"codex_api_quota_estimate": tc.estimate}
+			}
+			repo := &windowCostRepo{}
+			svc := ProvideAccountUsageService(codexAPIConnectionTestRepository{account: account}, repo, nil, nil, nil, nil, nil, nil, NewUsageCache(), nil, nil, gateway, nil)
+			started := time.Now()
+			usage, err := svc.GetUsage(t.Context(), account.ID)
+			require.NoError(t, err)
+			require.Len(t, repo.starts, 2)
+			if tc.fiveStart.IsZero() {
+				require.WithinDuration(t, started.Add(-5*time.Hour), repo.starts[0], time.Second)
+			} else {
+				require.True(t, tc.fiveStart.Equal(repo.starts[0]))
+			}
+			if tc.wantFailed {
+				require.Contains(t, usage.Error, "HTTP 401")
+				require.True(t, usage.NeedsReauth)
+				require.Nil(t, usage.CodexAPIQuota)
+				require.WithinDuration(t, started.Add(-7*24*time.Hour), repo.starts[1], time.Second)
+			} else {
+				require.Empty(t, usage.Error)
+				require.True(t, weeklyStart.Equal(repo.starts[1]))
+			}
+			require.True(t, usage.FiveHour.UtilizationUnknown)
+			require.Equal(t, 1.0, usage.FiveHour.WindowStats.Cost)
+			require.Equal(t, 2.0, usage.SevenDay.WindowStats.Cost)
+		})
+	}
+}

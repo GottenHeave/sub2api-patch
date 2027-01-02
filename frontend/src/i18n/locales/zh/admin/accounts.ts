@@ -575,6 +575,8 @@ export default {
         grokLastProbe: '探测 {time}',
         grokLastHeadersSeen: '响应头 {time}',
         passiveSampled: '被动采样',
+        rollingWindow: '近 {window}',
+        rollingWindowTooltip: '没有 {window} 的额度读数：这里是最近 {window} 的用量',
         activeQuery: '查询',
         quotaRefreshFailedCached: '刷新失败，当前显示历史额度，不能确认剩余额度。',
         quotaRefreshFailedUnknown: '刷新失败，当前额度未知。',
