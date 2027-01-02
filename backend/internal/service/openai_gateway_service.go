@@ -235,6 +235,10 @@ type OpenAIUsage struct {
 	CacheReadInputTokens        int `json:"cache_read_input_tokens,omitempty"`
 	ImageOutputTokens           int `json:"image_output_tokens,omitempty"`
 
+	// ReasoningTokens is already counted in OutputTokens; nil when the
+	// upstream does not say.
+	ReasoningTokens *int `json:"reasoning_tokens,omitempty"`
+
 	// Per-turn service-tier metadata for multi-turn loops (e.g. server-side video_read)
 	// so each turn is priced using its own credential-resolved tier.
 	RequestedServiceTier  string `json:"-"`

@@ -1637,3 +1637,30 @@ func TestRelay_IsFirstTokenEventDecidesEveryTurnFirstToken(t *testing.T) {
 		t.Fatal("relay did not stop after cancellation")
 	}
 }
+
+func TestRelay_ReasoningTokensPerTurnAndInTotal(t *testing.T) {
+	t.Parallel()
+
+	completed := func(id, details string) passthroughTestFrame {
+		return passthroughTestFrame{
+			msgType: coderws.MessageText,
+			payload: []byte(`{"type":"response.completed","response":{"id":"` + id + `","usage":{"input_tokens":7,"output_tokens":9` + details + `}}}`),
+		}
+	}
+	upstreamConn := newPassthroughTestFrameConn([]passthroughTestFrame{
+		completed("resp_1", `,"output_tokens_details":{"reasoning_tokens":5}`),
+		completed("resp_2", ``),
+		completed("resp_3", `,"output_tokens_details":{"reasoning_tokens":0}`),
+	}, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var turns []*int
+	result, relayExit := Relay(ctx, newPassthroughTestFrameConn(nil, false), upstreamConn,
+		[]byte(`{"type":"response.create","model":"gpt-5.3-codex","input":[]}`),
+		RelayOptions{OnTurnComplete: func(turn RelayTurnResult) { turns = append(turns, turn.Usage.ReasoningTokens) }})
+	require.Nil(t, relayExit)
+	five, zero := 5, 0
+	require.Equal(t, []*int{&five, nil, &zero}, turns)
+	require.Equal(t, &five, result.Usage.ReasoningTokens)
+}

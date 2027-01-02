@@ -18,6 +18,7 @@ import (
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
+	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -2119,6 +2120,7 @@ func accumulateOpenAIUsage(dst *OpenAIUsage, add OpenAIUsage) {
 	dst.ImageInputTokens += add.ImageInputTokens
 	dst.ImageCacheReadTokens += add.ImageCacheReadTokens
 	dst.OutputTokens += add.OutputTokens
+	dst.ReasoningTokens = openaiwsv2.AddReasoningTokens(dst.ReasoningTokens, add.ReasoningTokens)
 	dst.CacheCreationInputTokens += add.CacheCreationInputTokens
 	dst.CacheCreation5mTokens += add.CacheCreation5mTokens
 	dst.CacheCreation1hTokens += add.CacheCreation1hTokens

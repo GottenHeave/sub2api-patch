@@ -162,6 +162,10 @@ type UsageLog struct {
 	ImageOutputTokens int
 	ImageOutputCost   float64
 
+	// ReasoningTokens is the part of OutputTokens the upstream reports as
+	// reasoning; nil when it does not say.
+	ReasoningTokens *int
+
 	InputCost                 float64
 	OutputCost                float64
 	CacheCreationCost         float64
