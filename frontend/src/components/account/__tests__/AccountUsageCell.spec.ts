@@ -422,6 +422,53 @@ describe('AccountUsageCell', () => {
     wrapper.unmount()
   })
 
+  it('shows recorded window usage on the Codex API account limit and marks windows it lacks', async () => {
+    const stats = (requests: number) => ({ requests, tokens: requests * 1000, cost: requests, user_cost: requests })
+    const recorded = {
+      five_hour: { utilization: 0, utilization_unknown: true, window_stats: stats(5) },
+      seven_day: { utilization: 0, utilization_unknown: true, window_stats: stats(7) }
+    }
+    const window = (seconds: number) => ({ used_percent: 10, limit_window_seconds: seconds, reset_after_seconds: 60, reset_at: 1793970000 })
+    const bars = async (id: number, response: Record<string, unknown>) => {
+      getUsage.mockResolvedValue({ ...recorded, ...response })
+      const wrapper = mount(AccountUsageCell, {
+        props: { account: makeAccount({ id, platform: 'openai', type: 'codex-api' }) },
+        global: { stubs: { OpenAIQuotaResetCell: true } }
+      })
+      await flushPromises()
+      const found = wrapper.findAllComponents({ name: 'UsageProgressBar' }).map(bar => bar.props())
+      const text = wrapper.text()
+      wrapper.unmount()
+      return { found, text }
+    }
+
+    // Upstream windows carry the account's usage; another meter's do not.
+    const upstream = await bars(9110, { codex_api_quota: {
+      fetched_at: 1793966400,
+      rate_limit: { primary_window: window(18000), secondary_window: window(604800) },
+      additional_rate_limits: [{ limit_name: 'Spark', metered_feature: 'spark', rate_limit: { primary_window: window(18000) } }]
+    } })
+    expect(upstream.found.map(bar => bar.windowStats?.requests)).toEqual([5, 7, undefined])
+    expect(upstream.found.map(bar => bar.utilizationUnknown)).toEqual([false, false, false])
+
+    // A weekly-only estimate gets the last 5 hours in front, without a percentage.
+    const weekly = await bars(9111, { codex_api_quota: {
+      fetched_at: 1793966400,
+      additional_rate_limits: [{ limit_name: 'estimate', metered_feature: '', rate_limit: { primary_window: window(604800) } }]
+    } })
+    expect(weekly.found).toHaveLength(2)
+    expect(weekly.found[0]).toMatchObject({ label: 'admin.accounts.usageWindow.rollingWindow', utilizationUnknown: true, windowStats: stats(5) })
+    expect(weekly.found[1]).toMatchObject({ label: '7d', utilization: 10, utilizationUnknown: false, windowStats: stats(7) })
+
+    // An unreadable quota keeps its error next to both recorded windows.
+    const unread = await bars(9112, { error: 'Codex API usage returned HTTP 401' })
+    expect(unread.found.map(bar => [bar.utilizationUnknown, bar.windowStats?.requests])).toEqual([[true, 5], [true, 7]])
+    expect(unread.text).toContain('HTTP 401')
+
+    // Sums without a quota or an error come from a restricted view of one.
+    expect((await bars(9113, {})).found).toHaveLength(0)
+  })
+
   it('uses actual Codex API durations and derives reset time when only a countdown is available', async () => {
     getUsage.mockResolvedValue({
       codex_api_quota: {
